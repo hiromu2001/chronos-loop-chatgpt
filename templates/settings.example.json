@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "roles": {
+    "design": {"mode": "auto", "assignee": null, "fallback_ok": false},
+    "implement": {"mode": "auto", "assignee": null, "fallback_ok": false},
+    "review": {"mode": "auto", "assignee": null, "fallback_ok": false}
+  },
+  "preference": ["cli:codex", "cli:claude", "cli:gemini"],
+  "detect": ["codex", "claude", "gemini"],
+  "cli": {}
+}
