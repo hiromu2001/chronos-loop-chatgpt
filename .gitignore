@@ -1,0 +1,4 @@
+private/
+config/domains.local.json
+__pycache__/
+*.pyc
