@@ -75,19 +75,42 @@ MARK_LINES = {"", "--version", "exec -", "-p", "--print"}
 def _append_mark(p, line):
     if not p:
         return
-    # 既存ファイルが模擬専用印（既知の印行だけ）でなければ追記しない（別ファイルの汚染防止）
+    # 既存ファイルが模擬専用印（既知の印行だけ）でなければ追記しない（別ファイルの汚染防止）。
+    # 新規なら排他作成（O_EXCL）。既存なら O_NOFOLLOW で開いた同じ fd を検査し、その fd へ追記する（検査後の差替えを許さない。P2-3）
+    nf = getattr(os, "O_NOFOLLOW", 0)
+    created = False
     try:
-        with open(p, "rb") as f:
-            cur = f.read(1048577)
-        if len(cur) > 1048576 or any(l not in MARK_LINES for l in cur.decode("utf-8").splitlines()):
-            sys.stderr.write("sim mark_file is not a sim mark file\\n"); sys.exit(126)
-    except FileNotFoundError:
-        pass
-    except (OSError, UnicodeDecodeError):
+        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | nf, 0o600)
+        created = True
+    except FileExistsError:
+        try:
+            fd = os.open(p, os.O_RDWR | os.O_APPEND | nf)
+        except OSError:
+            sys.stderr.write("sim mark_file unreadable\\n"); sys.exit(126)
+    except OSError:
         sys.stderr.write("sim mark_file unreadable\\n"); sys.exit(126)
-    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(p, flags, 0o600)
     try:
+        if not created:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            st = os.fstat(fd)
+            if (st.st_mode & 0o170000) != 0o100000 or st.st_size > 1048576:
+                sys.stderr.write("sim mark_file is not a sim mark file\\n"); sys.exit(126)
+            cur = b""
+            while len(cur) < st.st_size:
+                chunk = os.pread(fd, st.st_size - len(cur), len(cur))
+                if not chunk:
+                    break
+                cur += chunk
+            try:
+                bad = any(l not in MARK_LINES for l in cur.decode("utf-8").splitlines())
+            except UnicodeDecodeError:
+                bad = True
+            if bad:
+                sys.stderr.write("sim mark_file is not a sim mark file\\n"); sys.exit(126)
         os.write(fd, (line + "\\n").encode("utf-8", "replace"))
     finally:
         os.close(fd)
@@ -267,12 +290,42 @@ def is_sim_spec(path):
         return False
 
 def _sim_append_mark(path, line):
+    """模擬専用印ファイルへ1行追記する。新規は排他作成。既存は O_NOFOLLOW で開いた fd をその場で検査し、同じ fd へ追記する
+    （パスを開き直さないので、検査と追記の間の差替え・リンク化で別ファイルを汚染しない。P2-3）。"""
     if not path:
         return
-    _check_mark_file(path)  # 模擬専用印以外へは追記しない
-    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    nf = getattr(os, "O_NOFOLLOW", 0)
+    created = False
     try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | nf, 0o600)
+        created = True
+    except FileExistsError:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_APPEND | nf)
+        except OSError:
+            raise ChronosError(1, "模擬CLI仕様の mark_file を確認できません")
+    except OSError:
+        raise ChronosError(1, "模擬CLI仕様の mark_file を確認できません")
+    try:
+        if not created:
+            with contextlib.suppress(ImportError, OSError):
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 1048576:
+                raise ChronosError(1, "模擬CLI仕様の mark_file が通常ファイルではありません")
+            cur = b""
+            while len(cur) < st.st_size:
+                chunk = os.pread(fd, st.st_size - len(cur), len(cur))
+                if not chunk:
+                    break
+                cur += chunk
+            try:
+                bad = any(l not in MARK_LINES for l in cur.decode("utf-8").splitlines())
+            except UnicodeDecodeError:
+                raise ChronosError(1, "模擬CLI仕様の mark_file を読めません")
+            if bad:
+                raise ChronosError(1, "模擬CLI仕様の mark_file は模擬専用印ファイル以外を指定できません（既存ファイルを汚染しません）")
         os.write(fd, (line + "\n").encode("utf-8", "replace"))
     finally:
         os.close(fd)

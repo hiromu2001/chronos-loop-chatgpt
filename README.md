@@ -25,7 +25,7 @@ ChatGPTが `AGENTS.md` と `INSTALL_FOR_CHATGPT.md` を読んで、設定ファ�
 | 照合待ち（unknown） | リース期限切れは自動で再実行せず、結果物を探して `reconcile` する |
 | 担当選択 | `roles.py`: auto推奨・手動固定・外部CLIは段階制許可（既定は起動しない） |
 | 公開除外 | `check_public.py` と `.gitignore` で個人データ・秘密の混入を検査 |
-| 持ち運び | `export` / `import`（sha256付き） |
+| 持ち運び | `export` / `import`（sha256付き。sha256は鍵なしの破損検出用で、真正性の保証ではありません。範囲は `INSTALL_FOR_CHATGPT.md` の「export/import の同一性の保証範囲」） |
 
 ## できないこと・制約
 

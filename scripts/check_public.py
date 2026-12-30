@@ -45,7 +45,7 @@ REQUIRED_FILES = (".gitignore", ".publiccheck-allow", "AGENTS.md", "DESIGN_V2.md
                   "scripts/check_public.py", "scripts/clcore.py", "scripts/ledger.py", "scripts/roles.py",
                   "scripts/setup_chatgpt.py", "templates/domains.example.json", "templates/settings.example.json",
                   "tests/helpers.py", "tests/test_hardening.py", "tests/test_ledger.py", "tests/test_public.py",
-                  "tests/test_rereview2.py", "tests/test_rereview5.py", "tests/test_rereview6.py", "tests/test_rereview7.py", "tests/test_roles.py", "tests/test_setup.py", "tests/test_store.py")
+                  "tests/test_rereview2.py", "tests/test_rereview5.py", "tests/test_rereview6.py", "tests/test_rereview7.py", "tests/test_rereview8.py", "tests/test_roles.py", "tests/test_setup.py", "tests/test_store.py")
 # GIT_* 環境変数（GIT_INDEX_FILE・GIT_DIR 等）で別インデックス・別リポジトリを検査させる迂回を防ぐため全て除去し、必要分のみ明示する
 GIT_ENV = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                GIT_OPTIONAL_LOCKS="0", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")

@@ -912,7 +912,7 @@ def cmd_import(a):
                 c.settled_bootstrap(cur)  # 正常な現行台帳から確定記録を作り直し、その続きであることを検査する
                 sst, sdoc = c.settled_load(new["ledger_id"])
         if sst == "ok":
-            sp = c.settled_forward_problems(new, sdoc)
+            sp = c.settled_forward_problems(new, sdoc, cur if st == "ok" else None)
             if sp:
                 raise ChronosError(1, "確定記録（失敗回数・確定結果・承認消費・実行ID・証拠）の続きではない import は拒否します。"
                                       f"復旧には restore --from-backup を使ってください: {', '.join(sp)}")

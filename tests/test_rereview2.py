@@ -558,7 +558,7 @@ class R3P005ReleaseCandidate(Base):
         r = self.check(root, "--release")
         self.assertEqual(r.returncode, 0, r.stdout)
         n = len(check_public.REQUIRED_FILES)
-        self.assertEqual(n, 26)                                    # 公開予定の全ファイル（試験ファイル含む。第5回で test_rereview5.py、事前監査6で test_rereview6.py、第6回追随で test_rereview7.py を追加）
+        self.assertEqual(n, 27)                                    # 公開予定の全ファイル（試験ファイル含む。第5回で test_rereview5.py、事前監査6で test_rereview6.py、第6回追随で test_rereview7.py、事前監査6残件で test_rereview8.py を追加）
         self.assertIn(f"検査対象ファイル {n} 件", r.stdout)
         self.assertIn(f"必須ファイル {n} 件を確認", r.stdout)
         r = self.check(root, "--release", "--worktree")

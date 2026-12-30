@@ -71,17 +71,67 @@ python3 scripts/check_public.py --compare-dist <配布ツリー>
 `import --replace`、`roles.py allow ... --tier 3`（`--ack-external-send --ack-billing` 必須）は本人承認が必要な操作です。
 
 - `restore` は実行権を戻しません（running/waiting および開始有無を確定できない ready を unknown に隔離）。`reconcile`（done/not_done）で照合し、`recovery-ack` するまで `start` は拒否されます（cancel だけでは解除できません）。
-- 復旧は台帳本体・`.bak` とは独立した確定記録 `private/settled.json`（保護対象・手で消さない）も使います。`restore` は、確定済み（done/cancelled）の結果と元証拠の保護、業務キーごとの失敗回数、消費済み承認、`.bak` より後に追加された作業（unknown として戻す）を巻き戻しません。確定記録を読めない場合は ready の作業も unknown へ隔離します。`import` も確定記録の続きでなければ拒否します（失敗回数の上限は `restore`/`.bak` のみの `import` でも迂回できません）。解除前に再度 `restore` しても未解決の隔離・消失実行・消失作業は引き継がれます。
+- 復旧は台帳本体・`.bak` とは独立した確定記録 `private/settled.json`（保護対象・手で消さない）も使います。`restore` は、確定済み（done/cancelled）の結果と元証拠の保護、業務キーごとの失敗回数、消費済み承認、`.bak` より後に追加された作業（unknown として戻す）を巻き戻しません。確定記録を読めない場合は ready の作業も unknown へ隔離します。壊れた確定記録は `settled.corrupt-*.json` へ退避してから作り直し（退避できなければ作り直しを中止します）、退避した記録に読める範囲で残る元証拠のパスは、上書きの保護に引き続き使います。`import` も確定記録の続きでなければ拒否します（失敗回数の上限は `restore`/`.bak` のみの `import` でも迂回できません）。解除前に再度 `restore` しても未解決の隔離・消失実行・消失作業は引き継がれます。
 - `recovery-ack` は、台帳へ戻らなかった消失作業は `--confirm-lost-task <ID>`、実行ロックが無く終了を確認できない外部実行は `--confirm-lost-exec <ID>` を、確認したIDごとに付けたときだけ解除できます（`--why` も必要）。timeout・終了確認不能の実行記録は終了の確定とみなしません。
 - `waiting` への `done`/`fail` は現行の `--handoff-id`＋`--generation`、`--token`、または `--manual-confirm --why <5文字以上>` が必要です。
 - 3回失敗後の再実行は `retry` だけでなく `start` でも `--new-approach` が必要です（取消し＋再追加でも回避できません）。
 - `roles.py exec` は台帳の running 作業（`--task`/`--token`）に連動し、同じ世代の再送はしません。送信開始時の台帳ID・epoch・世代・実行権・exec_id を終了時に照合し、遅延結果は新世代を変更せず照合記録として保全します。遅延した結果（成功・失敗・認証失敗）は、本文を成功出力として返さず、終了コード3で終わり、CLI設定も変更しません。許可の取消しと起動は同じ設定ロックの下で確定順序が決まり、起動直前の最終確認から起動までの間に取消し・再許可は割り込めません。外部処理は実行ロックを継承するため、実行親が失われても外部処理が終了するまで再送・手動確定は拒否されます。許可は固定した実行ファイルと `args` を含む署名に結び付きます。
-- **実外部CLIは、版確認（`--version`）を含め一切起動しません**（実機の通信遮断下の版確認・実行引数形状が未検証のため、ソース上の固定値で保留。環境変数・設定・運用では解除できません）。未検証の実CLIは段2以上へ昇格させず、`auto` でも選びません。試験用の模擬モード（`CHRONOS_EXEC_SIMULATION=1`、本人が明示した試験時のみ）でも、起動できるのは `private/sim-bin/` 直下のデータ駆動の模擬仕様（JSON、`"format": "chronos-sim-cli-1"`、リンク不可・64KB以下）だけです（固定の専用ワーカーが空の環境で読み、仕様の中身をシェルとして実行しません）。模擬仕様の `signal_file` は新規作成のみで、既に存在するファイルは（空でも）開き直さず起動を拒否し、`mark_file` は模擬専用の印だけのファイルにしか追記しません。PATH上の実CLIは探しも起動もしません。外部担当には手動引渡し（`external:*`）を使います。
+- **実外部CLIは、版確認（`--version`）を含め一切起動しません**（実機の通信遮断下の版確認・実行引数形状が未検証のため、ソース上の固定値で保留。環境変数・設定・運用では解除できません）。未検証の実CLIは段2以上へ昇格させず、`auto` でも選びません。試験用の模擬モード（`CHRONOS_EXEC_SIMULATION=1`、本人が明示した試験時のみ）でも、起動できるのは `private/sim-bin/` 直下のデータ駆動の模擬仕様（JSON、`"format": "chronos-sim-cli-1"`、リンク不可・64KB以下）だけです（固定の専用ワーカーが空の環境で読み、仕様の中身をシェルとして実行しません）。模擬仕様の `signal_file` は新規作成のみで、既に存在するファイルは（空でも）開き直さず起動を拒否し、`mark_file` は模擬専用の印だけのファイルにしか追記しません（新規は排他作成、既存は開いた同じファイル記述子をその場で検査して追記するので、検査と追記の間にパスを差し替えても別のファイルは汚染されません）。PATH上の実CLIは探しも起動もしません。外部担当には手動引渡し（`external:*`）を使います。
 - 外部実行の開始・終了は台帳とは別に `private/exec/begin-*.json` / `end-*.json` へ永続記録され、`import --replace` は、生存中の外部実行がある間は拒否（コード3）、台帳が現行の『続き』（同じ台帳ID・履歴の前方一致・確定済みdone・試行数・実行IDを保持）でなければ拒否します（古いexportで実行履歴・完了・失敗回数は戻せません）。別の台帳へ置換する場合は、本人が現行の `ledger.json` と `.bak` を退避してから取り込みます。
 - 新しい方法（`--new-approach`）の承認は、業務キーと試行番号に固定され、一回の開始で消費されます（再利用できません）。
 - `show`/`list`/`export` は実行権トークンを出力しません（`start` の応答だけが返します）。`export --out` は台帳登録済みの証拠ファイルも上書きできません。
 - `verify` は未検証の旧証拠（LEGACY）のみでも終了コード1を返し、`--json` では `status: "LEGACY"` / `verified: false` で区別します。
 - `check_public.py` はコミット予定の内容（git index）とステージ済み `.gitignore` を検査し、検査不能なものは例外にできず NG にします（公開判定は検査不能0件）。例外は `.publiccheck-allow` に `rule|path|行のsha256|理由` で書きます（NG行に書き方が出ます）。公開前は、確定インデックス（`--release`）・作業ツリー（`--release --worktree`）・配布ツリー（`--compare-dist <DIR>`：一覧とSHA-256の一致、必須ファイル全件、バイトコード0）を全て実行します。
+
+## export/import の同一性の保証範囲
+
+`export` の `sha256` は**鍵を持たない自己チェックサム**です。目的は破損・取り違えの検出で、改ざん防止・作成者の証明ではありません。内容を書き換えて `sha256` を計算し直せば、そのまま通ります。鍵付き署名は実装していません。保証する範囲と、しない範囲は次のとおりです。
+
+| 区分 | 内容 |
+|---|---|
+| 保証する | export の破損・欠落の検出／同じ `ledger_id` の台帳に対し、確定記録（`private/settled.json`）が持つ失敗回数・確定結果・消費済み承認・実行ID・元証拠を巻き戻す／消す import の拒否／現行台帳が空でなければ `--replace`（本人承認）が必要 |
+| 保証しない | export を作った者・時刻の真正性／`ledger_id` を書き換えた export の同一性。`ledger_id` が違えば別の台帳として扱い、その ID の確定記録が無ければ失敗回数の床などは掛かりません（上限3回の数え直しになります）。`private/` を書き換えられる相手（同じ利用者権限のプロセスを含む）への防御 |
+| 運用 | `ledger_id` を手で変えない。別の台帳として取り込む場合は、本人が現行の `ledger.json` と `.bak` を退避したうえで `import --replace` を承認する（別台帳の取り込みは、失敗回数が新しく数え直されることを承知のうえで行う）。真正性が必要なら、export ファイルの `sha256` を別経路（本人の記録）で控えて照合する |
+
+`import` は、確定印前（台帳へ置換される前に失敗した書込み）の確定行・証拠・実行ID・世代・試行回数を確定済みとして扱いません。台帳が置換されたと確認できる（台帳本体の revision が確定印前の revision に届いている）場合だけ、確定済みとして巻戻しを拒否します。失敗した書込みの残骸は、次に成功した書込みで確定記録から取り除かれます。
+
+## 証拠IDが重複した旧台帳の移行手順
+
+旧版の `import` で、同じ作業の `file` 証拠に同じ証拠ID（`eid`）を持った台帳は、現行版では検証に落ちます（`file証拠.eid が作業内で重複しています`）。`ledger.json` も `.bak` も同じ理由で開けないことがあります。検証を緩める自動修復はありません。本人の確認のうえ、次の手順で**重複した2件目以降の `eid` だけ**を外した複製を作って置き換えます（`eid` は任意項目で、無い証拠は旧証拠として登録操作ID・内容で一対一に照合されます。パス・sha256・サイズは変わりません）。
+
+1. 書き込み系コマンドを実行しない。`private/` ディレクトリごと別の場所へコピーして退避する。
+2. 次のスクリプトを `eid-repair.py` として保存し、複製を作る（元のファイルは変更せず、出力先が既にあれば何もしない）。
+
+```python eid-repair
+import json, os, sys
+src, dst = sys.argv[1], sys.argv[2]
+if os.path.exists(dst):
+    sys.exit("出力先が既に存在します: " + dst)
+doc = json.load(open(src, encoding="utf-8"))
+fixed = []
+for t in doc["tasks"]:
+    seen = set()
+    for e in t.get("evidence", []):
+        eid = e.get("eid") if e.get("kind") == "file" else None
+        if not eid:
+            continue
+        if eid in seen:
+            del e["eid"]
+            fixed.append((t["id"], eid))
+        else:
+            seen.add(eid)
+if not fixed:
+    sys.exit("重複した証拠IDはありません。何も作りません")
+fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(doc, f, ensure_ascii=False, indent=2); f.write("\n")
+for tid, eid in fixed:
+    print("eid を外した:", tid, eid)
+```
+
+3. `python3 eid-repair.py private/ledger.json private/ledger.repaired.json` を実行し、表示された作業・証拠IDが想定どおりか本人が確認する。`ledger.json` が開けず `.bak` だけが正常な場合は `private/ledger.json.bak` を入力にする。
+4. `private/ledger.json` を別名で退避してから、`ledger.repaired.json` を `private/ledger.json` へ置く。
+5. `python3 scripts/ledger.py verify` と `list` が成功することを確認する。次に書き込みが成功すると `.bak` は正常な世代へ作り直される。確定記録（`settled.json`）は変更しない。
 
 ## 終了コード
 

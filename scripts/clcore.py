@@ -726,6 +726,8 @@ def _settled_read(p):
         _req(isinstance(doc.get("ledger_id"), str) and doc["ledger_id"], "ledger_id")
         _req(isinstance(doc.get("tasks"), dict) and isinstance(doc.get("keys"), dict), "tasks/keys")
         _req(_isint(doc.get("committed_rev")), "committed_rev")
+        _req(doc.get("base") is None or (isinstance(doc["base"], dict) and isinstance(doc["base"].get("tasks"), dict)
+                                          and isinstance(doc["base"].get("keys"), dict)), "base")
         for tid, ent in doc["tasks"].items():
             _req(ID_RE.match(tid) is not None and isinstance(ent, dict), "task")
             for k in ("key", "title"):
@@ -757,6 +759,36 @@ def settled_max_rev(doc):
     revs += [e.get("final_rev") or 0 for e in doc.get("tasks", {}).values()]
     return max(revs)
 
+def _salvage_evidence_paths(p):
+    """壊れた確定記録から、読める範囲で証拠パスを拾う（JSONとして読めれば path/snapshot を走査、読めなければ文字列を正規表現で拾う）。
+    保護の判定（上書きの拒否）にだけ使う。拾えなくても失敗にしない（None を返さない）。"""
+    try:
+        raw = Path(p).read_bytes()[:16 * 1024 * 1024].decode("utf-8", "replace")
+    except OSError:
+        return []
+    found = []
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        doc = None
+    if doc is not None:
+        stack = [doc]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    if k in ("path", "snapshot") and isinstance(v, str) and v:
+                        found.append(v)
+                    elif isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(x, list):
+                stack.extend(v for v in x if isinstance(v, (dict, list)))
+    else:
+        for m in re.finditer(r'"(?:path|snapshot)"\s*:\s*"((?:[^"\\]|\\.)*)"', raw):
+            with contextlib.suppress(ValueError):
+                found.append(json.loads('"' + m.group(1) + '"'))
+    return [evidence_real_path({"path": x}) for x in found]
+
 def settled_evidence_paths():
     """確定記録（現行＋他台帳の保管分）に残る元証拠・写しの実体パス。読めない記録があれば None を含める。"""
     out = []
@@ -764,7 +796,10 @@ def settled_evidence_paths():
     files = [settled_path()] + (sorted(pd.glob("settled.*.json")) if pd.is_dir() else [])
     for f in files:
         if f.name.startswith("settled.corrupt-"):
-            continue  # 読めず退避された記録（再作成済み）。保護判定に含めると export が恒久的に止まる（P2-1）
+            # 読めず退避された記録（再作成済み）。読めないこと自体は保護判定に含めない（export が恒久的に止まる。P2-1）が、
+            # 読める部分に残る元証拠・写しのパスは保護に使う（台帳の登録喪失と確定記録の破損が重なった場合。G3）
+            out.extend(_salvage_evidence_paths(f))
+            continue
         st, doc = _settled_read(f)
         if st == "unreadable":
             out.append(None)
@@ -807,11 +842,20 @@ def _dead_ids_of(t):
         dead.update(x for x in (h.get("na_revoked") or ()) if isinstance(x, str))
     return dead
 
-def settled_merge(old, data):
-    """確定記録に台帳 data を単調に反映した新しい記録を返す（値は増えるだけ・確定行は消えない）。"""
+def settled_merge(old, data, cur_rev=None):
+    """確定記録に台帳 data を単調に反映した新しい記録を返す（値は増えるだけ・確定行は消えない）。
+    cur_rev: 現在の台帳本体の revision（読めたときだけ。確定印前の直前書込みが台帳へ置換されたかの判定に使う）。"""
     rev = data["revision"]
     if isinstance(old, dict) and old.get("ledger_id") == data["ledger_id"]:
         doc = json.loads(json.dumps(old))
+        ob = old.get("base")
+        pend = old.get("pending_rev")
+        not_applied = pend is not None and ((cur_rev < pend) if cur_rev is not None else (rev <= pend))
+        if not_applied and isinstance(ob, dict) and isinstance(ob.get("tasks"), dict) and isinstance(ob.get("keys"), dict):
+            # 直前の確定印前の書込みは台帳へ置換されなかった（台帳本体の revision が確定印前の revision に届いていない）。
+            # その書込み由来の証拠・実行ID・世代・試行回数・確定行（G1/G2）は、確定済みの基準（base）へ戻してから今回の台帳を反映する
+            doc["tasks"] = json.loads(json.dumps(ob["tasks"]))
+            doc["keys"] = json.loads(json.dumps(ob["keys"]))
     else:
         doc = {"format": SETTLED_FORMAT, "ledger_id": data["ledger_id"], "committed_rev": rev - 1, "tasks": {}, "keys": {}}
     doc["pending_rev"] = rev
@@ -826,6 +870,9 @@ def settled_merge(old, data):
             row = cur_by_id.get(tid)
             if row is None or row["status"] != fin["status"]:
                 ent.pop("final", None); ent.pop("final_rev", None)
+    if isinstance(old, dict) and old.get("ledger_id") == data["ledger_id"]:
+        # 今回の書込みが台帳へ置換されなかった場合に戻れる基準（これまでに置換済みと確認できる内容。settled_commit で除く）
+        doc["base"] = {"tasks": json.loads(json.dumps(doc["tasks"])), "keys": json.loads(json.dumps(doc["keys"]))}
     for t in data["tasks"]:
         ent = doc["tasks"].setdefault(t["id"], {})
         ent.update(key=t["key"], title=t["title"], domain=t.get("domain"), role=t.get("role"), owner=t["owner"], status=t["status"])
@@ -863,15 +910,23 @@ def settled_prewrite(data):
     old = None
     if st == "unreadable":
         aside = unique_path(private_dir() / f"settled.corrupt-{utc_stamp()}.json")
-        with contextlib.suppress(OSError):
+        try:
             os.replace(str(settled_path()), str(aside))  # 読めない記録は退避して作り直す（restore/import 側は読めない記録を保守的に扱う）
+        except OSError as e:
+            # 退避できないまま作り直すと、壊れた記録にしか残っていない元証拠・失敗回数の手掛かりが失われる。上書きせず止める（何も書かない。G3）
+            raise ChronosError(5, f"壊れた確定記録(settled.json)を退避できないため、作り直しを中止しました（何も変更していません）: {e}")
     elif st == "ok" and cur["ledger_id"] != lid:
         atomic_write_text(settled_archive_path(cur["ledger_id"]), json.dumps(cur, ensure_ascii=False, sort_keys=True, indent=1) + "\n")
         st2, d2 = _settled_read(settled_archive_path(lid))
         old = d2 if st2 == "ok" else None
     elif st == "ok":
         old = cur
-    settled_write(settled_merge(old, data))
+    cur_rev = None
+    with contextlib.suppress(Exception):
+        stl, curd = load_state()
+        if stl == "ok" and curd.get("ledger_id") == lid:
+            cur_rev = curd["revision"]
+    settled_write(settled_merge(old, data, cur_rev))
 
 def settled_commit(ledger_id, rev):
     """台帳置換の成功後に確定印を付ける。これより前の final_rev を持つ確定行だけを『確定結果』として復旧で適用する。"""
@@ -880,6 +935,7 @@ def settled_commit(ledger_id, rev):
         raise ChronosError(5, "台帳は置換済みですが、確定記録を確認できず確定印を付けられませんでした（結果を確認してください）")
     doc["committed_rev"] = max(doc["committed_rev"], rev)
     doc.pop("pending_rev", None)
+    doc.pop("base", None)
     settled_write(doc)
 
 def settled_bootstrap(data):
@@ -887,8 +943,15 @@ def settled_bootstrap(data):
     settled_write(settled_merge(None, data))
     settled_commit(data["ledger_id"], data["revision"])
 
-def settled_forward_problems(new, doc):
-    """new（import する台帳）が確定記録の『続き』でない点（確定結果・失敗回数・承認消費・実行ID・証拠の巻戻し／欠落）。"""
+def settled_forward_problems(new, doc, cur=None):
+    """new（import する台帳）が確定記録の『続き』でない点（確定結果・失敗回数・承認消費・実行ID・証拠の巻戻し／欠落）。
+    cur: 現行の台帳（正常に読めたときだけ）。確定印前（pending_rev あり）の書込みが現行台帳へ置換されていない（台帳の revision が
+    pending_rev に届かない）なら、その書込み由来の確定行・証拠・実行ID・世代・試行回数は確定済みの基準（base）へ戻して判定する
+    （失敗した書込みの残骸が、正常な台帳の往復 import を恒久的に拒否しない。G1/G2）。置換済み（台帳が載せている）なら確定済みとして扱う。"""
+    ob = doc.get("base")
+    if cur is not None and isinstance(ob, dict) and isinstance(ob.get("tasks"), dict) and isinstance(ob.get("keys"), dict) \
+            and doc.get("pending_rev") is not None and cur.get("ledger_id") == doc.get("ledger_id") and cur["revision"] < doc["pending_rev"]:
+        doc = dict(doc, tasks=ob["tasks"], keys=ob["keys"])
     problems = []
     new_by_id = {t["id"]: t for t in new["tasks"]}
     for tid, ent in sorted(doc["tasks"].items()):
