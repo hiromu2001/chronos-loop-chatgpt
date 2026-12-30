@@ -955,6 +955,16 @@ def settled_apply(obj, doc, ts):
             continue
         if fin and pending:
             uncertain[tid] = "settled_pending"
+        # 世代・試行回数を床で引き上げる『前』に、バックアップ上の行が未実行だと証明できるかを判定する。
+        # 確定記録が開始済み（running/waiting/unknown）を記録している、または世代・試行回数がバックアップより進んでいる非確定作業は、
+        # 開始・実行済みかもしれない（部分破損で本体の行が失われた場合など）。個別照合（unknown 隔離）へ渡す（G-2 / 第6回）
+        if tid not in uncertain:
+            if ent.get("status") in ("running", "waiting", "unknown"):
+                uncertain[tid] = f"settled_status:{ent['status']}"
+            elif ent["generation"] > row["generation"]:
+                uncertain[tid] = "settled_gen_advanced"
+            elif ent["attempts"] > row["attempts"]:
+                uncertain[tid] = "settled_attempts_advanced"
         row["generation"] = max(row["generation"], ent["generation"])
         row["attempts"] = max(row["attempts"], ent["attempts"])
     for key, n in sorted(doc["keys"].items()):
@@ -1148,9 +1158,10 @@ def _registered_artifact_names(t):
                     names.add(Path(e[k]).name)
     return names
 
-def _scan_uncertain_from_artifacts(obj, corrupt_raw):
+def _scan_uncertain_from_artifacts(obj, corrupt_raw, expected_ids=()):
     """バックアップ本体以外に、開始済み・未確定の可能性があるタスクID集合と理由を返す。
     戻り値: (uncertain {tid: reason}, unreadable_current, seen_attempts {tid: 最大試行数}, 読めた退避・現行の文書のリスト)
+    expected_ids: 確定記録に残る作業ID。現行本体にバックアップ・確定記録にある作業行が欠けていれば、完全に読めた現行台帳として扱わない。
     確定済み（バックアップ上で done/cancelled）のタスクは、古い退避状態・成果物の存在だけでは決して巻き戻さない（P0-02）。"""
     bak_by_id = {t["id"]: t for t in obj["tasks"]}
     uncertain = {}
@@ -1172,6 +1183,11 @@ def _scan_uncertain_from_artifacts(obj, corrupt_raw):
                 if t.get("status") not in STATUSES or not _isint(t.get("generation")) or not _isint(t.get("attempts")) \
                         or not isinstance(t.get("history"), list):
                     return False
+        if label == "corrupt_current":
+            # 作業行そのものの欠落（部分破損）。残った行が完全でも、欠けた行の状態は読めていない（G-2 / 第6回）
+            present = {t["id"] for t in doc["tasks"]}
+            if (set(bak_by_id) | set(expected_ids)) - present:
+                return False
         docs.append(doc)
         for t in doc["tasks"]:
             tid = t["id"]
@@ -1358,10 +1374,11 @@ def restore_from_backup():
             atomic_write_bytes(saved, corrupt_raw)
         raw_copy = unique_path(private_dir() / f"ledger.restored-raw-{utc_stamp()}.json")
         atomic_write_bytes(raw_copy, raw)  # 原文はこの別名で保全（本体には実行権を戻さない）
-        uncertain, unreadable_current, seen_attempts, docs = _scan_uncertain_from_artifacts(obj, corrupt_raw)
+        sst, sdoc = settled_load(obj.get("ledger_id"))
+        uncertain, unreadable_current, seen_attempts, docs = _scan_uncertain_from_artifacts(
+            obj, corrupt_raw, expected_ids=(sdoc["tasks"].keys() if sst == "ok" else ()))
         ts = iso(now())
         # 台帳・.bak と独立した確定記録の床（確定結果・失敗回数・消失作業）を先に適用する（G-1）
-        sst, sdoc = settled_load(obj.get("ledger_id"))
         if sst != "ok":
             # 確定記録を読めない／無い＝未実行・未確定でないことも、失敗回数の床も証明できない。
             # 旧版からの移行直後など、既存の台帳・.bak があるのに確定記録が無い場合も同じく保守側に倒す（P0-2）
