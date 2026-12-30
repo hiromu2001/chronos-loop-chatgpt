@@ -138,7 +138,23 @@ def unique_path(path):
 
 # ---------- 正規化 ----------
 def norm(s): return " ".join(unicodedata.normalize("NFKC", s or "").casefold().split())
-def make_key(title, domain): return norm(title) + "|" + norm(domain)
+def legacy_key(title, domain): return norm(title) + "|" + norm(domain)
+
+
+def make_key(title, domain):
+    """Canonical pair encoding. It contains no literal pipe, unlike v2 legacy keys."""
+    return json.dumps([norm(title), norm(domain)], ensure_ascii=False,
+                      separators=(",", ":")).replace("|", "\\u007c")
+
+
+def task_key(task):
+    """Derive identity, never split or compare an ambiguous legacy stored key."""
+    return make_key(task["title"], task.get("domain"))
+
+
+def valid_task_key(task):
+    return task["key"] in (task_key(task), legacy_key(task["title"], task.get("domain")))
+
 def new_id(): return uuid.uuid4().hex[:8]
 
 def check_id(tid):
@@ -245,10 +261,10 @@ def validate(d):
         _req(t["status"] in STATUSES, "status 列挙外")
         _req(t.get("domain") is None or isinstance(t["domain"], str), "domain 不正")
         _req(t.get("role") in (None,) + ROLES, "role 列挙外")
-        _req(t["key"] == make_key(t["title"], t.get("domain")), "task.key が title/domain の正規化と一致しません")
+        _req(valid_task_key(t), "task.key が title/domain の正規化と一致しません")
         if t["status"] in ACTIVE:
-            _req(t["key"] not in active_keys, "同一活動キーの稼働タスクが重複しています")
-            active_keys.add(t["key"])
+            _req(task_key(t) not in active_keys, "同一活動キーの稼働タスクが重複しています")
+            active_keys.add(task_key(t))
         _req(t["generation"] >= 0 and t["attempts"] >= 0, "数値が負")
         _req(t.get("legacy_unverified") in (None, True), "legacy_unverified 不正")
         lease = t.get("lease", "missing")
@@ -728,14 +744,20 @@ def _settled_read(p):
         _req(_isint(doc.get("committed_rev")), "committed_rev")
         _req(doc.get("base") is None or (isinstance(doc["base"], dict) and isinstance(doc["base"].get("tasks"), dict)
                                           and isinstance(doc["base"].get("keys"), dict)), "base")
-        for tid, ent in doc["tasks"].items():
-            _req(ID_RE.match(tid) is not None and isinstance(ent, dict), "task")
-            for k in ("key", "title"):
-                _req(isinstance(ent.get(k), str), k)
-            _req(_isint(ent.get("generation")) and _isint(ent.get("attempts")), "gen/attempts")
-            _req(isinstance(ent.get("evidence", []), list), "evidence")
-            fin = ent.get("final")
-            _req(fin is None or (isinstance(fin, dict) and fin.get("status") in ("done", "cancelled") and _isint(ent.get("final_rev"))), "final")
+        for rec in (doc, doc.get("base")):
+            if rec is None:
+                continue
+            _req(all(isinstance(k, str) and _isint(n) and n >= 0 for k, n in rec["keys"].items()), "key floors")
+            for tid, ent in rec["tasks"].items():
+                _req(ID_RE.match(tid) is not None and isinstance(ent, dict), "task")
+                for k in ("key", "title"):
+                    _req(isinstance(ent.get(k), str), k)
+                _req(ent.get("domain") is None or isinstance(ent["domain"], str), "domain")
+                _req(valid_task_key(ent), "key が title/domain と一致しません")
+                _req(_isint(ent.get("generation")) and _isint(ent.get("attempts")), "gen/attempts")
+                _req(isinstance(ent.get("evidence", []), list), "evidence")
+                fin = ent.get("final")
+                _req(fin is None or (isinstance(fin, dict) and fin.get("status") in ("done", "cancelled") and _isint(ent.get("final_rev"))), "final")
     except (OSError, ValueError, UnicodeDecodeError) as e:
         return "unreadable", str(e)
     return "ok", doc
@@ -842,6 +864,38 @@ def _dead_ids_of(t):
         dead.update(x for x in (h.get("na_revoked") or ()) if isinstance(x, str))
     return dead
 
+def settled_key_floors(doc):
+    """Recover pair-specific floors from persisted per-task entries (incl. old v2).
+
+    Legacy aggregates used a delimiter and sometimes joined different pairs.
+    Disambiguate only with recorded attempts. Preserve any unmatched or larger
+    aggregate conservatively, rather than discard an unexplained attempt limit.
+    """
+    floors, legacy = {}, {}
+    for ent in doc.get("tasks", {}).values():
+        pair = task_key(ent)
+        floors[pair] = max(floors.get(pair, 0), ent["attempts"])
+        legacy.setdefault(legacy_key(ent["title"], ent.get("domain")), set()).add(pair)
+    for key, n in doc.get("keys", {}).items():
+        if key in floors:
+            floors[key] = max(floors[key], n)
+        elif key in legacy:
+            pairs = legacy[key]
+            if n > max(floors[pair] for pair in pairs):
+                for pair in pairs:
+                    floors[pair] = max(floors[pair], n)
+        else:
+            floors[key] = max(floors.get(key, 0), n)
+    return floors
+
+
+def _floor_rows(rows, key):
+    # An unmatched legacy aggregate has no reliable pair to which it can be
+    # attributed; retain the previous conservative fallback for that record.
+    return [t for t in rows if task_key(t) == key
+            or ("|" in key and legacy_key(t["title"], t.get("domain")) == key)]
+
+
 def settled_merge(old, data, cur_rev=None):
     """確定記録に台帳 data を単調に反映した新しい記録を返す（値は増えるだけ・確定行は消えない）。
     cur_rev: 現在の台帳本体の revision（読めたときだけ。確定印前の直前書込みが台帳へ置換されたかの判定に使う）。"""
@@ -858,6 +912,7 @@ def settled_merge(old, data, cur_rev=None):
             doc["keys"] = json.loads(json.dumps(ob["keys"]))
     else:
         doc = {"format": SETTLED_FORMAT, "ledger_id": data["ledger_id"], "committed_rev": rev - 1, "tasks": {}, "keys": {}}
+    doc["keys"] = settled_key_floors(doc)
     doc["pending_rev"] = rev
     doc["epoch"] = max(doc.get("epoch", 0), data.get("epoch", 0))
     # 確定印前（final_rev > committed_rev）の確定行は、これから書く台帳（＝現行台帳の続き）がその確定を載せている場合だけ残す。
@@ -889,7 +944,8 @@ def settled_merge(old, data, cur_rev=None):
             rec.update({k: e[k] for k in SETTLED_EVIDENCE_KEYS if e.get(k) is not None})
             if _ev_ident(rec) not in have:
                 evs.append(rec); have.add(_ev_ident(rec))
-        doc["keys"][t["key"]] = max(doc["keys"].get(t["key"], 0), t["attempts"])
+        pair = task_key(t)
+        doc["keys"][pair] = max(doc["keys"].get(pair, 0), t["attempts"])
         if t["status"] in ("done", "cancelled"):
             row = json.loads(json.dumps(t))
             prev = ent.get("final")
@@ -958,7 +1014,7 @@ def settled_forward_problems(new, doc, cur=None):
         nt = new_by_id.get(tid)
         if nt is None:
             problems.append(f"{tid}(確定記録にある作業が消失)"); continue
-        if nt["key"] != ent["key"]:
+        if task_key(nt) != task_key(ent):
             problems.append(f"{tid}(業務キー変更)")
         if nt["generation"] < ent["generation"]:
             problems.append(f"{tid}(generation低下)")
@@ -975,8 +1031,8 @@ def settled_forward_problems(new, doc, cur=None):
             problems.append(f"{tid}(証拠の消失・一対一で対応しない証拠)")
         if ent.get("status") in ("running", "waiting", "unknown") and nt["status"] == "ready" and nt["generation"] <= ent["generation"]:
             problems.append(f"{tid}(readyへ巻戻し)")
-    for key, n in sorted(doc["keys"].items()):
-        rows = [t for t in new["tasks"] if t["key"] == key]
+    for key, n in sorted(settled_key_floors(doc).items()):
+        rows = _floor_rows(new["tasks"], key)
         if rows and max(t["attempts"] for t in rows) < n:
             problems.append(f"業務キー {key[:20]}(試行回数の巻戻し)")
     return problems
@@ -1030,8 +1086,8 @@ def settled_apply(obj, doc, ts):
                 uncertain[tid] = "settled_attempts_advanced"
         row["generation"] = max(row["generation"], ent["generation"])
         row["attempts"] = max(row["attempts"], ent["attempts"])
-    for key, n in sorted(doc["keys"].items()):
-        rows = [t for t in obj["tasks"] if t["key"] == key]
+    for key, n in sorted(settled_key_floors(doc).items()):
+        rows = _floor_rows(obj["tasks"], key)
         if rows and max(t["attempts"] for t in rows) < n:
             target = [t for t in rows if t["status"] not in ("done", "cancelled")] or rows
             target[-1]["attempts"] = n
@@ -1061,6 +1117,10 @@ class Tx:
         self.regs = []
     @property
     def rev(self): return self.data["revision"] + 1  # この変更が付ける revision
+    @property
+    def result_revision(self):
+        """The revision represented by a successful dirty or skipped response."""
+        return self.data["revision"] + int(self.dirty)
 
 def hist(tx, t, frm, to, by, why="", **extra):
     t["history"].append({"at": iso(now()), "rev": tx.rev, "from": frm, "to": to, "by": by, "why": why, **extra})
@@ -1165,17 +1225,17 @@ def init_ledger():
             return "kept", info
         raise state_error(st, info)
 
-def migrate_v1():
+def migrate_v1(*, with_revision=False):
     """('migrated'|'noop', backup_path|None)。不正要素・未知の状態は読み飛ばさず拒否（何も書かない）。"""
     st, info = load_state()
     if st == "ok":
-        return "noop", None
+        return ("noop", None, info["revision"]) if with_revision else ("noop", None)
     if st != "v1":
         raise state_error(st, info)
     with lock(True):
         st, v1 = load_state()
         if st == "ok":
-            return "noop", None
+            return ("noop", None, v1["revision"]) if with_revision else ("noop", None)
         if st != "v1":
             raise state_error(st, v1)
         bk = unique_path(private_dir() / f"ledger.v1-{utc_stamp()}.json")
@@ -1209,7 +1269,7 @@ def migrate_v1():
                 t["note"] = "v1のdone（証拠は未検証）。必要なら実体を確認してください"
             data["tasks"].append(t)
         write_ledger(data)
-        return "migrated", bk
+        return ("migrated", bk, data["revision"]) if with_revision else ("migrated", bk)
 
 def _registered_artifact_names(t):
     """バックアップ上のタスクに登録済みの証拠ファイル名（原本・写し）。"""

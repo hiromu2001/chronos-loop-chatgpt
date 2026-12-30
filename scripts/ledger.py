@@ -228,8 +228,7 @@ def public_task(t, keep_lease=False):
 
 # ---------- コマンド ----------
 def cmd_init(a):
-    res, _ = c.init_ledger()
-    d = c.load_state()[1]
+    res, d = c.init_ledger()
     return {"message": "台帳を作成しました" if res == "created" else "既存の台帳を保持しました（何も変更していません）",
             "revision": d.get("revision") if isinstance(d, dict) else None}
 
@@ -238,11 +237,11 @@ def cmd_add(a):
         key = c.make_key(a.title, a.domain)
         if not c.norm(a.title):
             raise ChronosError(1, "タイトルが空です")
-        same = [t for t in tx.data["tasks"] if t["key"] == key]
+        same = [t for t in tx.data["tasks"] if c.task_key(t) == key]
         for t in same:
             if t["status"] in c.ACTIVE:
                 tx.skip()
-                return {"message": f"重複防止: 既に存在します id={t['id']} status={t['status']}", "task": t}
+                return {"message": f"重複防止: 既に存在します id={t['id']} status={t['status']}", "task": t, "revision": tx.result_revision}
         for t in same:
             if t["status"] == "failed":
                 tx.skip()
@@ -261,7 +260,7 @@ def cmd_add(a):
             t["id"] = c.new_id()
         c.hist(tx, t, None, "ready", holder(), "add" + (f"(attempts引継ぎ={carried})" if carried else ""))
         tx.data["tasks"].append(t)
-        return {"message": f"追加 id={t['id']} {t['title']}", "task": t}
+        return {"message": f"追加 id={t['id']} {t['title']}", "task": t, "revision": tx.result_revision}
 
 def write_handoff(t, role, assignee, hid):
     c.check_id(hid)
@@ -288,7 +287,7 @@ python3 scripts/ledger.py done {t['id']} --handoff-id {hid} --generation {t['gen
     return p, f"handoff/{fname}"
 
 def _max_attempts(data, key):
-    return max([x["attempts"] for x in data["tasks"] if x["key"] == key] or [0])
+    return max([x["attempts"] for x in data["tasks"] if c.task_key(x) == key] or [0])
 
 def _dead_grant_ids(t):
     dead = set()
@@ -324,7 +323,17 @@ def _stamp_grant(h, na, key, max_att, for_gen, gid=None, consumed=False, revoked
         h["na_revoked"] = list(revoked)
     return gid
 
+def _lease_expiry(minutes):
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+        raise ChronosError(1, "--lease-min は正の整数で指定してください")
+    try:
+        return c.iso(c.now() + timedelta(minutes=minutes))
+    except (ValueError, OverflowError):
+        raise ChronosError(1, "--lease-min が有効な日時の範囲を超えています")
+
+
 def cmd_start(a):
+    _lease_expiry(a.lease_min)
     with c.ledger_read() as d:  # 保存済みの工程を見て担当解決する（--role 省略でも迂回させない）
         saved_role = find(d, a.id).get("role")
     if a.role and saved_role and a.role != saved_role:
@@ -342,6 +351,7 @@ def cmd_start(a):
 
 def _start(a, role, saved_role, res):
     with c.ledger_tx(a.expect_rev) as tx:
+        expires = _lease_expiry(a.lease_min)
         t = find(tx, a.id)
         if t.get("role") != saved_role:
             raise ChronosError(3, "担当解決の後に工程が変更されました。もう一度実行してください")
@@ -358,7 +368,7 @@ def _start(a, role, saved_role, res):
         if _commit_dead_open_exec(tx.data, t):
             tx.skip()
             raise ChronosError(1, "未終了の外部実行があるため start できません。作業を unknown にしました（reconcile してください）")
-        max_att = _max_attempts(tx.data, t["key"])
+        max_att = _max_attempts(tx.data, c.task_key(t))
         na = (getattr(a, "new_approach", None) or "").strip()
         next_gen = t["generation"] + 1
         prior_unconsumed = _unconsumed_grant_ids(t)
@@ -389,23 +399,24 @@ def _start(a, role, saved_role, res):
             _apply_grant_settlement(t["history"][-1])
             t["handoff"] = {"id": hid, "generation": t["generation"], "token_sha256": None, "path": relp}
             t["note"] = f"外部担当 {res['assignee']} へ引き渡し待ち。メモ: {relp}"
-            return {"message": f"waiting id={t['id']} 引き渡しメモ: {p}（外部送信はしていません）", "task": t}
+            return {"message": f"waiting id={t['id']} 引き渡しメモ: {p}（外部送信はしていません）", "task": t, "revision": tx.result_revision}
         token = str(uuid.uuid4())
-        t["lease"] = {"token": token, "holder": holder(), "expires": c.iso(c.now() + timedelta(minutes=a.lease_min))}
+        t["lease"] = {"token": token, "holder": holder(), "expires": expires}
         move(tx, t, "running", "start" + (f" new_approach: {na}" if na else ""))
         _apply_grant_settlement(t["history"][-1])
         extra = ""
         if res:
             extra = f" owner={res['assignee']}" + (" 自己レビュー" if res["self_review"] else "") + (" 代替" if res.get("substitute") else "")
         return {"message": f"running id={t['id']} {t['title']}{extra}\ntoken={token} generation={t['generation']}",
-                "task": t, "issued": True}
+                "task": t, "issued": True, "revision": tx.rev}
 
 def cmd_renew(a):
+    _lease_expiry(a.lease_min)
     with c.ledger_tx(a.expect_rev) as tx:
         t = find(tx, a.id)
         check_token(t, a.token)
-        t["lease"]["expires"] = c.iso(c.now() + timedelta(minutes=a.lease_min))
-        return {"message": f"リースを延長 id={t['id']} expires={t['lease']['expires']}", "task": t}
+        t["lease"]["expires"] = _lease_expiry(a.lease_min)
+        return {"message": f"リースを延長 id={t['id']} expires={t['lease']['expires']}", "task": t, "revision": tx.result_revision}
 
 def cmd_wait(a):
     with c.ledger_tx(a.expect_rev) as tx:
@@ -420,7 +431,7 @@ def cmd_wait(a):
         tok = t["lease"]["token"]
         move(tx, t, "waiting", a.why or "wait"); t["note"] = a.why or t["note"]
         t["handoff"] = {"id": uuid.uuid4().hex[:16], "generation": t["generation"], "token_sha256": sha_text(tok)}
-        return {"message": f"waiting id={t['id']} handoff-id={t['handoff']['id']} generation={t['generation']}", "task": t}
+        return {"message": f"waiting id={t['id']} handoff-id={t['handoff']['id']} generation={t['generation']}", "task": t, "revision": tx.result_revision}
 
 def cmd_done(a):
     with c.ledger_tx(a.expect_rev) as tx:
@@ -442,7 +453,7 @@ def cmd_done(a):
         with collect_evidence(a, tx, t) as recs:
             t["evidence"].extend(recs)
             move(tx, t, "done", a.why or "done")
-        return {"message": f"done id={t['id']} {t['title']}（証拠{len(t['evidence'])}件）", "task": t}
+        return {"message": f"done id={t['id']} {t['title']}（証拠{len(t['evidence'])}件）", "task": t, "revision": tx.result_revision}
 
 def cmd_fail(a):
     with c.ledger_tx(a.expect_rev) as tx:
@@ -463,7 +474,7 @@ def cmd_fail(a):
             deny(t, "fail")
         t["attempts"] += 1
         move(tx, t, "failed", a.why or "fail"); t["note"] = a.why or ""
-        return {"message": f"failed id={t['id']} attempts={t['attempts']}", "task": t}
+        return {"message": f"failed id={t['id']} attempts={t['attempts']}", "task": t, "revision": tx.result_revision}
 
 def _record_recovery_reconcile(tx, tid):
     rec = tx.data.get("recovery")
@@ -512,7 +523,7 @@ def cmd_reconcile(a):
             c.hist(tx, t, "unknown", "unknown", holder(), "reconcile:unknown " + (a.why or ""))
             t["history"][-1].update(kind="reconcile", outcome="unknown")
             t["note"] = a.why or t["note"]
-        return {"message": f"reconcile {a.outcome} id={t['id']} status={t['status']}", "task": t}
+        return {"message": f"reconcile {a.outcome} id={t['id']} status={t['status']}", "task": t, "revision": tx.result_revision}
 
 def cmd_cancel(a):
     confirmed = _confirm_ended_arg(a)
@@ -534,7 +545,7 @@ def cmd_cancel(a):
         move(tx, t, "cancelled", a.why or "cancel")
         if confirmed:
             t["history"][-1]["exec_ended_confirmed"] = True
-        return {"message": f"cancelled id={t['id']}", "task": t}
+        return {"message": f"cancelled id={t['id']}", "task": t, "revision": tx.result_revision}
 
 def cmd_retry(a):
     with c.ledger_tx(a.expect_rev) as tx:
@@ -546,11 +557,11 @@ def cmd_retry(a):
             tx.skip()
             raise ChronosError(1, "未終了の外部実行があるため retry できません。作業を unknown にしました（reconcile してください）")
         for o in tx.data["tasks"]:  # 同名の新しい作業・完了済みがあるのに古い作業を再開させない
-            if o is not t and o["key"] == t["key"] and o["status"] in c.ACTIVE + ("done",):
+            if o is not t and c.task_key(o) == c.task_key(t) and o["status"] in c.ACTIVE + ("done",):
                 raise ChronosError(1, f"同名の作業 id={o['id']} が {o['status']} のため、この作業は retry できません")
         why = "retry"
         na = (a.new_approach or "").strip()
-        max_att = _max_attempts(tx.data, t["key"])
+        max_att = _max_attempts(tx.data, c.task_key(t))
         prior_unconsumed = _unconsumed_grant_ids(t)
         if t["status"] == "failed" and max_att >= MAX_AUTO_RETRY:
             if not na:
@@ -562,7 +573,7 @@ def cmd_retry(a):
             _stamp_grant(t["history"][-1], na, t["key"], max_att, t["generation"] + 1, revoked=prior_unconsumed)  # 直後の開始世代のみ有効
         elif prior_unconsumed:
             t["history"][-1]["na_revoked"] = prior_unconsumed
-        return {"message": f"ready id={t['id']}", "task": t}
+        return {"message": f"ready id={t['id']}", "task": t, "revision": tx.result_revision}
 
 def _is_definitively_reconciled(rec, t):
     tid = t["id"]
@@ -590,7 +601,7 @@ def cmd_recovery_ack(a):
         rec = tx.data.get("recovery")
         if not rec or not rec.get("pending"):
             tx.skip()
-            return {"message": "復旧の未確定操作はありません（何もしません）"}
+            return {"message": "復旧の未確定操作はありません（何もしません）", "revision": tx.data["revision"]}
         confirm_execs = set(getattr(a, "confirm_lost_exec", None) or [])
         confirm_tasks = set(getattr(a, "confirm_lost_task", None) or [])
         by_id = {t["id"]: t for t in tx.data["tasks"]}
@@ -632,7 +643,7 @@ def cmd_recovery_ack(a):
                 c.journal_write("confirm", eid, {"exec_id": eid, "ledger_id": tx.data["ledger_id"], "outcome": "confirmed_ended",
                                                  "ended_confirmed": True, "by": "recovery-ack", "at": c.iso(c.now())})
         tx.data["recovery"] = {**rec, "pending": False, "cleared": c.iso(c.now()), "why": a.why.strip(), "lost_confirmed": lost_confirmed}
-        return {"message": "復旧の未確定操作を照合済みにしました。start できます"}
+        return {"message": "復旧の未確定操作を照合済みにしました。start できます", "revision": tx.rev}
 
 def fmt(t):
     s = t["status"]
@@ -671,14 +682,14 @@ def cmd_verify(a):
             "extra": {"verified": bad == 0 and unv == 0, "status": status, "bad_count": bad, "legacy_count": unv}}
 
 def cmd_migrate(a):
-    res, bk = c.migrate_v1()
-    return {"message": "何もしません（移行済み）" if res == "noop" else f"v1から移行しました。退避: {bk}"}
+    res, bk, rev = c.migrate_v1(with_revision=True)
+    return {"message": "何もしません（移行済み）" if res == "noop" else f"v1から移行しました。退避: {bk}", "revision": rev}
 
 def cmd_restore(a):
     if not a.from_backup:
         raise ChronosError(1, "--from-backup を指定してください")
     saved, obj, raw_copy, q = c.restore_from_backup()
-    return {"message": f"復元しました（rev={obj['revision']} epoch={obj['epoch']}）。壊れた本体の退避: {saved or 'なし'}\n"
+    return {"revision": obj["revision"], "message": f"復元しました（rev={obj['revision']} epoch={obj['epoch']}）。壊れた本体の退避: {saved or 'なし'}\n"
                        f"バックアップ原文の保全: {raw_copy}\n"
                        f"実行権は復活させていません（実行中/結果待ち {len(q)} 件を unknown へ隔離、旧トークンは全て無効）。\n"
                        "未確定操作の照合: unknown を reconcile し、確認できたら `ledger.py recovery-ack --why <確認内容>`。それまで start は拒否されます"}
@@ -721,6 +732,47 @@ def _pick(d, keys):
                 out[k] = m
     return out
 
+def _portable_task_labels(tasks):
+    """Redact labels without coalescing different task identities.
+
+    Labels are allocated by identity group, including retired rows, so retries
+    and completed history keep their grouping. A suffix uses only an already
+    public random task ID, not a private path or a hash of one.
+    """
+    groups = {}
+    for src in tasks:
+        groups.setdefault(c.task_key(src), []).append(src)
+    projected = {}
+    for key, group in groups.items():
+        # Prefer a representation from the group that redaction actually shortened.
+        candidates = [(c.redact_note(t["title"]),
+                       c.redact_note(t["domain"]) if t.get("domain") is not None else None)
+                      for t in group]
+        projected[key] = min(candidates, key=lambda x: len(x[0]) + len(x[1] or ""))
+    buckets = {}
+    for key, (title, domain) in projected.items():
+        buckets.setdefault(c.make_key(title, domain), []).append(key)
+    occupied = set(buckets)
+    for base, keys in buckets.items():
+        if len(keys) == 1:
+            continue
+        for key in keys:
+            if key == base:  # preserve the real, unredacted label if present
+                continue
+            title, domain = projected[key]
+            opaque = min(t["id"] for t in groups[key])
+            n = 0
+            while True:
+                label = f"{title} [portable:{opaque}{'-' + str(n) if n else ''}]"
+                pair = c.make_key(label, domain)
+                if pair not in occupied:
+                    occupied.add(pair)
+                    projected[key] = (label, domain)
+                    break
+                n += 1
+    return projected
+
+
 def export_ledger(d):
     """持ち出し用の台帳コピー。許可リストの項目だけを新規に生成し、有効な実行権（lease.token・handoffの照合値）と
     環境依存情報を持ち出さない（自由入力の new_approach 等も why と同じ最小化を受ける）。"""
@@ -728,8 +780,17 @@ def export_ledger(d):
     if isinstance(d.get("recovery"), dict):
         led["recovery"] = _pick(d["recovery"], EXPORT_RECOVERY_KEYS)
     led["tasks"] = []
+    labels = _portable_task_labels(d["tasks"])
     for src in d["tasks"]:
         t = _pick(src, EXPORT_TASK_KEYS)
+        original_identity = c.task_key(src)
+        title, domain = labels[original_identity]
+        if c.make_key(t["title"], t.get("domain")) != c.make_key(title, domain):
+            t["title"], t["domain"] = title, domain
+        # Derive storage key from public labels. Never export the source's
+        # private, unredacted key. Unchanged legacy rows retain their v2 format.
+        t["key"] = (src["key"] if c.task_key(t) == original_identity
+                    else c.task_key(t))
         t["lease"] = None
         t["evidence"] = []
         for e in src["evidence"]:
@@ -742,7 +803,9 @@ def export_ledger(d):
                 ev["text"] = c.redact_note(e["text"])
             t["evidence"].append(ev)
         t["history"] = [_pick(h, EXPORT_HIST_KEYS) for h in src["history"]]
-        for h in t["history"]:
+        for original, h in zip(src["history"], t["history"]):
+            if original.get("na_key") == src["key"]:
+                h["na_key"] = t["key"]
             if "by" in h:
                 h["by"] = _redact_by(h["by"])
         t["handoff"] = None
@@ -815,7 +878,7 @@ def _check_forward(base, new, label):
         nt = new_by_id.get(t["id"])
         if nt is None:
             problems.append(f"{t['id']}(消失)"); continue
-        if nt["key"] != t["key"]:
+        if c.task_key(nt) != c.task_key(t):
             problems.append(f"{t['id']}(業務キー変更)")
         if nt["generation"] < t["generation"]:
             problems.append(f"{t['id']}(generation低下)")
@@ -1078,7 +1141,7 @@ def cmd_import(a):
                                "lost_execs": list(dict.fromkeys(_union("lost_execs") + unproven_execs)), "lost_tasks": lost_tasks}
         # import確定時は import後台帳を .bak にも書く（直後の破損→restore で import前へ巻き戻さない）
         c.write_ledger(new, bak_same=True)
-    return {"message": f"import しました（{len(new['tasks'])}件, rev={new['revision']}, epoch={new['epoch']}）。証拠の実体は戻りません: verify で MISSING を確認してください"
+    return {"revision": new["revision"], "message": f"import しました（{len(new['tasks'])}件, rev={new['revision']}, epoch={new['epoch']}）。証拠の実体は戻りません: verify で MISSING を確認してください"
             + (f" 退避: {replaced}" if replaced else "")}
 
 
@@ -1138,6 +1201,8 @@ def build_parser():
 REWRITE_CMDS = {"add", "start", "renew", "wait", "done", "fail", "reconcile", "cancel", "retry", "recovery-ack", "import"}
 
 def _run(a):
+    if a.cmd in ("start", "renew"):
+        _lease_expiry(a.lease_min)
     if a.cmd in REWRITE_CMDS:
         c.flush_expiry()
     return a.fn(a)
@@ -1164,8 +1229,6 @@ def main(argv=None):
             out["task"] = public_task(t, keep_lease=bool(res.get("issued")))  # tokenを返すのは start の発行時だけ
         if "tasks" in res:
             out["tasks"] = [public_task(x) for x in res["tasks"]]
-        if out["revision"] is None and "task" in res:
-            st, d = c.load_state(); out["revision"] = d.get("revision") if st == "ok" else None
         print(json.dumps(out, ensure_ascii=False))
     else:
         print(res["message"], file=sys.stderr if err else sys.stdout)

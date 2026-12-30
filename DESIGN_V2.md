@@ -58,7 +58,7 @@ private/                     (mode 0700)
   "updated": "ISO8601 UTC",
   "tasks": [{
     "id": "8桁hex",
-    "key": "正規化タイトル（重複判定用）",
+    "key": "正規化した title/domain のペア（業務キー）",
     "title": "...", "domain": "勉強|null", "role": "design|implement|review|null",
     "owner": "担当ID（例 chatgpt, cli:codex, external:muse）",
     "status": "ready|running|waiting|unknown|done|failed|cancelled",
@@ -106,11 +106,11 @@ private/                     (mode 0700)
 
 ### 1.7 二重実行防止（追加キー＋所有権リース＋世代）
 
-- **add**: `key = NFKC → casefold → 空白をまとめて strip（＋domain）`。同じ key の作業が ready/running/waiting/unknown にあれば新しく作らない。既存の id を出して終了コード0（冪等）。同じ key が done/cancelled にある場合は `--again` を付けたときだけ追加する。
+- **add**: title と domain をそれぞれ NFKC → casefold → 空白の正規化し、区切り文字に依存しないペアで同一性を判定。新版キーは JSON 配列を文字列化したもの（旧schema 2の区切り文字形式も読める。旧版へのダウングレードは非対応）。同じ key の作業が ready/running/waiting/unknown にあれば新しく作らない。既存の id を出して終了コード0（冪等）。同じ key が done/cancelled にある場合は `--again` を付けたときだけ追加する。
 - **start ID [--role R] [--lease-min 30]**: ready のときだけ受け付ける。`generation += 1`、`lease.token = uuid4` を発行し、標準出力に `token=... generation=N` を出す。running に対しては、リースが有効でも切れていても終了コード3（期限切れなら reconcile へ誘導する）。
-- **renew ID --token T**: token が一致し、running で期限内のときだけ延長する。
+- **renew ID --token T**: token が一致し、running で期限内のときだけ延長する。start/renew の `--lease-min` は有効範囲の正の整数のみ。0・負数・日時範囲外は変更前に拒否する。
 - **done / fail / wait ID --token T**: token と generation が現行と一致したときだけ受け付ける。一致しなければ「遅延書き込みを拒否」として終了コード3。台帳は変えず、拒否したことも history に残さない（無関係な実行に書かせない）。
-- **期限切れの扱い**: 書き換え系コマンドは、ロックを取った直後に「running でリース期限切れ」の作業を unknown へ移す（history の why は `lease_expired`）。**この回収は後続の要求の成否と独立に先に確定（コミット）する**ため、要求が拒否された・重複で変更0件だった場合でも unknown は保存される（要求自身の変更は従来どおり0件）。自動で ready に戻さない。その作業の副作用（ファイル生成・送信など）が起きたかどうか分からないため。
+- **期限切れの扱い**: 書き換え系コマンドは、ロックを取った直後に「running でリース期限切れ」の作業を unknown へ移す（history の why は `lease_expired`）。**この回収は後続の要求の成否と独立に先に確定（コミット）する**ため、要求が拒否された・重複で変更0件だった場合でも unknown は保存される（要求自身の変更は従来どおり0件）。ただし不正なリース期間のような事前引数検査で拒否する場合は台帳を開く前に終了する。自動で ready に戻さない。その作業の副作用（ファイル生成・送信など）が起きたかどうか分からないため。
 
 ### 1.8 unknown（照合待ち）と三値照合
 
