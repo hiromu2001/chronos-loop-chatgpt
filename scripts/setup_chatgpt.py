@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """冪等セットアップ（install）と診断（--check / doctor）。
 
-install: private作成 → 旧パス移行 → 分野設定 → settings補完 → 台帳(init/migrate) → 自己テスト（一時ディレクトリ）
+install: 事前検査（読取のみ。破損・衝突があれば設定を含め変更0件で停止）
+        → private作成 → 旧パス移行 → 分野設定 → settings補完 → 台帳(init/migrate) → 自己テスト（一時ディレクトリ）
 --check: 何も書かない診断。OK/WARN/NG/UNKNOWN と理由1行を出す。NGがあれば終了コード1。
 """
-import argparse, json, os, subprocess, sys, tempfile
-from pathlib import Path
+import sys
+sys.dont_write_bytecode = True
+
+import argparse, json, os, subprocess, tempfile  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clcore as c  # noqa: E402
@@ -23,9 +27,47 @@ def read_bytes(p): return Path(p).read_bytes()
 
 
 # ---------- install ----------
+def preflight():
+    """読取のみの事前検査。[(level, msg, code)] のブロッカー（NG）を返す。1件でもあれば install は何も書かない。"""
+    blockers = []
+    # 台帳（破損・.bakだけ残存）
+    st, info = c.load_state()
+    if st in ("corrupt", "missing_bak"):
+        e = c.state_error(st, info)
+        blockers.append(("NG", f"台帳: {e.msg}", e.code))
+    # settings.json
+    sp = roles.settings_path()
+    if sp.exists():
+        try:
+            cur = json.loads(sp.read_text(encoding="utf-8"))
+            if not isinstance(cur, dict):
+                raise ValueError("not an object")
+            roles.load_settings()
+        except ChronosError as e:
+            blockers.append(("NG", f"settings.json が不正です: {e.msg}", 1))
+        except (ValueError, OSError):
+            blockers.append(("NG", "settings.json が壊れています（書き換えません）", 1))
+    # 旧パスとの衝突
+    dp = domains_path()
+    if LEGACY.exists() and dp.exists() and read_bytes(LEGACY) != read_bytes(dp):
+        blockers.append(("NG", "衝突：config/ と private/ の domains.local.json の内容が違います。どちらを正にするか本人に確認（何も変更していません）", 1))
+    # private/ が通常のディレクトリとして使えるか
+    d = c.private_dir()
+    if d.exists() and not d.is_dir():
+        blockers.append(("NG", f"private/ がディレクトリではありません: {d}", 1))
+    return blockers
+
+
 def install(args):
     out, rc = [], 0
     def say(level, msg): out.append((level, msg))
+
+    blockers = preflight()
+    if blockers:
+        for lv, msg, code in blockers:
+            say(lv, msg); rc = max(rc, code)
+        say("NG", "事前検査で問題があるため、設定・分野・台帳を含め何も変更せずに停止しました")
+        return out, rc
 
     c.ensure_private()
     say("OK", f"private/ を確認: {c.private_dir()}")
@@ -37,11 +79,8 @@ def install(args):
             c.atomic_write_bytes(dp, read_bytes(LEGACY))
             say("OK", "旧 config/domains.local.json を private/ へコピーしました")
             say("WARN", "旧ファイルが残っています。中身を確認したら削除してください（削除は本人承認）")
-        elif read_bytes(LEGACY) == read_bytes(dp):
-            say("WARN", "旧 config/domains.local.json が残っています（private側と同内容）。削除は本人承認")
         else:
-            say("NG", "衝突：config/ と private/ の domains.local.json の内容が違います。どちらを正にするか本人に確認（何も変更していません）")
-            rc = 1
+            say("WARN", "旧 config/domains.local.json が残っています（private側と同内容）。削除は本人承認")
     # 3. 分野設定
     if not dp.exists():
         tpl = ROOT / "templates" / "domains.example.json"
@@ -49,20 +88,25 @@ def install(args):
         say("OK", "private/domains.local.json をテンプレートから作成しました")
     else:
         say("OK", "private/domains.local.json は既存を保持")
-    # 4. settings
+    # 4. settings（排他ロック下で読み→補完→保存）
     try:
         tpl = json.loads((ROOT / "templates" / "settings.example.json").read_text(encoding="utf-8"))
         sp = roles.settings_path()
-        if sp.exists():
-            cur = json.loads(sp.read_text(encoding="utf-8"))
-            new = roles.deep_fill(cur, roles.deep_fill(tpl, roles.DEFAULTS))
-            if new != cur:
-                roles.save_settings(new); say("OK", "settings.json に足りないキーを補いました（既存値は不変）")
+        with roles.settings_lock():
+            if sp.exists():
+                cur = json.loads(sp.read_text(encoding="utf-8"))
+                roles.validate_raw_settings(cur)  # 補完の前に不完全・矛盾（modeの欠落等）を拒否する
+                new = roles.deep_fill(cur, roles.deep_fill(tpl, roles.DEFAULTS))
+                roles.validate_settings(new)
+                if new != cur:
+                    roles.save_settings(new); say("OK", "settings.json に足りないキーを補いました（既存値は不変）")
+                else:
+                    say("OK", "settings.json は変更なし")
             else:
-                say("OK", "settings.json は変更なし")
-        else:
-            roles.save_settings(roles.deep_fill(tpl, roles.DEFAULTS)); say("OK", "settings.json を作成しました")
-    except (ValueError, OSError):
+                new = roles.deep_fill(tpl, roles.DEFAULTS)
+                roles.validate_settings(new)
+                roles.save_settings(new); say("OK", "settings.json を作成しました")
+    except (ValueError, OSError, ChronosError):
         say("NG", "settings.json が壊れています（書き換えません）"); rc = 1
     # 5. 台帳
     try:
@@ -117,15 +161,28 @@ def doctor():
     else:
         add("台帳", "NG", c.state_error(st, info).msg)
     add(".bak", "OK" if c.bak_path().exists() else "WARN", "あり" if c.bak_path().exists() else "無し（書き込みが1回あれば作られる）")
+    if ledger is not None:
+        sst, sdoc = c.settled_load(ledger.get("ledger_id"))
+        if sst == "ok":
+            add("確定記録", "OK", f"settled.json rev={sdoc['committed_rev']} 作業={len(sdoc['tasks'])}件（確定結果・失敗回数・元証拠の保護。削除しない）")
+        elif sst == "missing":
+            add("確定記録", "WARN", "settled.json が無い（次の書き込みで作られる。それまで復旧時の確定結果・失敗回数の床がない）")
+        else:
+            add("確定記録", "NG", f"settled.json を読めない（restore/import は保守的に扱う。本人が退避して再作成）: {sdoc}")
     if ledger is None:
-        add("unknown/期限切れ", "UNKNOWN", "台帳を読めない"); add("証拠", "UNKNOWN", "台帳を読めない")
+        add("unknown/期限切れ", "UNKNOWN", "台帳を読めない"); add("証拠", "UNKNOWN", "台帳を読めない"); add("旧版移行・復旧", "UNKNOWN", "台帳を読めない")
     else:
         n = c.now()
         unk = sum(t["status"] == "unknown" for t in ledger["tasks"])
         exp = sum(t["status"] == "running" and c.parse_ts(t["lease"]["expires"]) <= n for t in ledger["tasks"])
         add("unknown/期限切れ", "WARN" if unk + exp else "OK", f"unknown={unk} 期限切れrunning={exp}" + ("（reconcile）" if unk + exp else ""))
-        bad = [f"{t['id']}:{lab}" for t in ledger["tasks"] for lab, _ in c.verify_task_evidence(t) if lab in ("MISSING", "CHANGED")]
+        bad = [f"{t['id']}:{lab}" for t in ledger["tasks"] for lab, _ in c.verify_task_evidence(t) if lab in c.BAD_LABELS]
         add("証拠", "WARN" if bad else "OK", ("MISSING/CHANGED: " + ",".join(bad[:10])) if bad else "実在・sha256一致（legacyは未検証）")
+        legacy = sum(bool(t.get("legacy_unverified")) for t in ledger["tasks"])
+        rec = ledger.get("recovery") or {}
+        add("旧版移行・復旧", "WARN" if (legacy or rec.get("pending")) else "OK",
+            f"未検証の旧done={legacy}件" + (f" / 復旧の未確定操作が未照合（unknown={len(rec.get('quarantined', []))}件→reconcile後 recovery-ack）" if rec.get("pending") else "")
+            if (legacy or rec.get("pending")) else "なし")
     # 分野設定
     dp = domains_path()
     try:
@@ -153,13 +210,21 @@ def doctor():
         if not found:
             add("外部CLI", "OK", "未検出（chatgpt単独で動く）")
         for n, i in found:
-            add(f"外部CLI {n}", "OK", f"段{i['tier']}" + {1: "（検出のみ・起動しない）", 2: "（--versionのみ可）", 3: f"（{','.join(i['roles'])}で実行可）"}[i["tier"]]
-                + (f" unavailable: {i['unavailable']}" if i.get("unavailable") else ""))
+            sim = bool(i.get("simulated"))
+            unverified_note = ("（模擬CLIのみ。実外部CLIの起動・送信は保留中で、実機の版確認ネットワーク遮断・実行引数形状は未確認）"
+                               if sim else "")
+            lvl = "WARN" if (i.get("invalid") or sim) else "OK"
+            desc = {1: "（検出のみ・起動しない）", 2: "（模擬CLIの--versionのみ可）" if sim else "（--versionのみ可）",
+                    3: (f"（模擬CLIで{','.join(i['roles'])}を試験可。実外部送信は保留）" if sim else f"（{','.join(i['roles'])}で実行可）")}[i["tier"]]
+            add(f"外部CLI {n}", lvl, f"段{i['tier']}" + desc
+                + (f" 許可無効（段{i['recorded_tier']}の記録）: {i['invalid']}" if i.get("invalid") else "")
+                + (f" unavailable: {i['unavailable']}" if i.get("unavailable") else "")
+                + unverified_note)
     except ChronosError as e:
         add("担当", "NG", e.msg)
     add("ファイル永続性", "UNKNOWN", "ChatGPT環境では残る保証がない。export を推奨")
     ng, notes = check_public.check(ROOT)
-    add("公開除外", "NG" if ng else "OK", (ng[0] + (f" ほか{len(ng) - 1}件" if len(ng) > 1 else "")) if ng else "check_public PASS" + (f"（{notes[0]}）" if notes else ""))
+    add("公開除外", "NG" if ng else "OK", (ng[0] + (f" ほか{len(ng) - 1}件" if len(ng) > 1 else "")) if ng else "check_public PASS" + (f"（{' / '.join(notes)}）" if notes else ""))
     return out
 
 

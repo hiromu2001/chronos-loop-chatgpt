@@ -6,9 +6,13 @@ REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "scripts"
 
 
-def run(script, *args, private=None, env=None, cwd=None, timeout=60, root=None):
+def run(script, *args, private=None, env=None, cwd=None, timeout=60, root=None, bytecode=False):
+    """bytecode=True: 通常起動と同じ条件（PYTHONDONTWRITEBYTECODE を設定しない）で実行する。"""
     e = dict(os.environ)
-    e["PYTHONDONTWRITEBYTECODE"] = "1"
+    if bytecode:
+        e.pop("PYTHONDONTWRITEBYTECODE", None)
+    else:
+        e["PYTHONDONTWRITEBYTECODE"] = "1"
     for k in ("CHRONOS_TEST", "CHRONOS_NOW", "CHRONOS_IN_SELFTEST"):
         e.pop(k, None)
     if private is not None:
@@ -67,16 +71,21 @@ class Base(unittest.TestCase):
                 out[p] = (os.stat(p).st_mtime_ns, Path(p).read_bytes())
         return out
 
-    def make_root(self, with_tests=False, git=False):
-        """scripts/templates(+tests)をコピーした作業ルートを作る。"""
+    def make_root(self, with_tests=False, git=False, full=False):
+        """公開予定ファイルを全件コピーした作業ルートを作る（P0-05: 部分候補で配布候補を代用しない）。
+        full=True は tests/ も含めた公開予定の全ファイル。"""
         root = self.tmp / "root"
         shutil.rmtree(root, ignore_errors=True)
         root.mkdir()
         shutil.copytree(REPO / "scripts", root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(REPO / "templates", root / "templates")
-        shutil.copy(REPO / ".gitignore", root / ".gitignore")
-        if with_tests:
+        shutil.copytree(REPO / "examples", root / "examples")
+        for name in (".gitignore", ".publiccheck-allow", "AGENTS.md", "DESIGN_V2.md", "INSTALL_FOR_CHATGPT.md", "LICENSE", "README.md"):
+            shutil.copy(REPO / name, root / name)
+        if with_tests or full:
             shutil.copytree(REPO / "tests", root / "tests", ignore=shutil.ignore_patterns("__pycache__"))
         if git:
             subprocess.run(["git", "init", "-q", str(root)], check=True)
+            # 公開検査は「ステージ済みの .gitignore」だけでignoreを検証する（P0-05）。配布予定内容として最初からステージしておく
+            subprocess.run(["git", "-C", str(root), "add", ".gitignore"], check=True)
         return root

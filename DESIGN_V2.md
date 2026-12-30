@@ -36,6 +36,8 @@ SQLiteへ移す条件（README の「設計判断」に1行書く）: タスク�
 private/                     (mode 0700)
   ledger.json                台帳本体
   ledger.json.bak            直前の「読めた」世代（1世代）
+  settled.json               確定記録（台帳・.bak と独立。確定結果・失敗回数・消費済み承認・元証拠・未解決の復旧情報。台帳置換の直前に先行更新し、成功後に確定印。削除しない）
+  settled.<hash>.json        別台帳へ切り替えた際の確定記録の保管（自動削除しない）
   ledger.lock                flock用（中身は空）
   ledger.corrupt-<UTC>.json  破損時の退避（自動削除しない）
   evidence/<task>-<n>.<ext>  証拠の実体（テキスト証拠もここにファイル化）
@@ -75,7 +77,7 @@ private/                     (mode 0700)
 ### 1.4 原子的保存とプロセス間ロック（`scripts/clcore.py`）
 
 - `with ledger_tx(expect_rev=None) as data:` の1関数に集約する。台帳を書き換えるコマンドは必ずこれを通す。
-  1. `private/ledger.lock` に `fcntl.flock(LOCK_EX)` をかける。0.1秒間隔で試し、10秒で諦めて終了コード4。
+  1. `private/ledger.lock` に `fcntl.flock(LOCK_EX)` をかける。0.05秒以下の間隔で試し、9.5秒で諦めて終了コード4（プロセス起動・終了を含めて10秒以内を保証）。
   2. 読み込み→検証（破損なら終了コード2、何も書かない）。
   3. `expect_rev` が指定されていて現在の revision と違えば終了コード3（競合）。
   4. 変更を適用し、`revision += 1` と `updated` を更新する。
@@ -108,7 +110,7 @@ private/                     (mode 0700)
 - **start ID [--role R] [--lease-min 30]**: ready のときだけ受け付ける。`generation += 1`、`lease.token = uuid4` を発行し、標準出力に `token=... generation=N` を出す。running に対しては、リースが有効でも切れていても終了コード3（期限切れなら reconcile へ誘導する）。
 - **renew ID --token T**: token が一致し、running で期限内のときだけ延長する。
 - **done / fail / wait ID --token T**: token と generation が現行と一致したときだけ受け付ける。一致しなければ「遅延書き込みを拒否」として終了コード3。台帳は変えず、拒否したことも history に残さない（無関係な実行に書かせない）。
-- **期限切れの扱い**: 書き換え系コマンドは、ロックを取った直後に「running でリース期限切れ」の作業を unknown へ移す（history の why は `lease_expired`）。自動で ready に戻さない。その作業の副作用（ファイル生成・送信など）が起きたかどうか分からないため。
+- **期限切れの扱い**: 書き換え系コマンドは、ロックを取った直後に「running でリース期限切れ」の作業を unknown へ移す（history の why は `lease_expired`）。**この回収は後続の要求の成否と独立に先に確定（コミット）する**ため、要求が拒否された・重複で変更0件だった場合でも unknown は保存される（要求自身の変更は従来どおり0件）。自動で ready に戻さない。その作業の副作用（ファイル生成・送信など）が起きたかどうか分からないため。
 
 ### 1.8 unknown（照合待ち）と三値照合
 
@@ -285,7 +287,7 @@ __pycache__/
 | ID | 項目 | 合格条件 |
 |---|---|---|
 | T01 | 原子保存 | `os.replace` の直前で例外を注入した後も `ledger.json` が元の内容のまま読め、tmp ファイルが残らない |
-| T02 | .bak 更新 | 書き込みが成功するたびに `.bak` が直前の revision と一致する |
+| T02 | .bak 更新 | 書き込みが成功するたびに `.bak` が直前の revision と一致する。**例外（明文化）**: `import` と `restore` の確定書込みだけは、書込み後の台帳そのものを `.bak` にも原子的に書く（直後の破損→restore で import／復旧前へ巻き戻さない・未解決の復旧情報を失わない）。復旧前の `.bak` 原文は `ledger.restored-raw-*` / `ledger.bak-before-import-*` に保全する。確定結果・失敗回数・承認消費・元証拠は `.bak` に依存せず `settled.json` が保持する（G-1） |
 | T03 | 同時追加 | 8プロセスが別タイトルを各10件 add した後、80件・revision=80・JSONとして正常 |
 | T04 | 同時 start | 同じ id に4プロセスが start すると、成功は1つだけで、残りは終了コード3 |
 | T05 | ロック待ち時間切れ | 他プロセスが lock を保持している間の書き込みが10秒以内に終了コード4になり、台帳は変わらない |
@@ -300,7 +302,7 @@ __pycache__/
 | T14 | verify | 証拠を削除すると MISSING、書き換えると CHANGED が出て終了コード1。状態は変わらない |
 | T15 | add の冪等 | 全角・大文字・空白違いの同じタイトルで既存 id が返り、件数が増えない。done 済みのタイトルは `--again` 無しで追加されない |
 | T16 | トークン必須 | token を誤る／省略すると done・fail・wait が終了コード3 |
-| T17 | 遅延書き込みの拒否 | start(token A) → 期限切れ → reconcile not_done → start(token B) → done(token A) が終了コード3、generation=2、状態は running(B) |
+| T17 | 遅延書き込みの拒否 | start(token A) → 期限切れ → reconcile not_done → start(token B) → done(token A) が終了コード3、generation=3、状態は running(B)（世代の内訳: 最初の start=1、reconcile not_done=+1 で 2、次の start=+1 で 3。§1.7 と §1.8 の +1 規則から導かれる値で、旧記述の「2」は誤り。2026-12-30 Astra指摘で訂正） |
 | T18 | 期限切れ→unknown | 時刻を注入して期限を過ぎた後、任意の書き換えコマンドで unknown になり、history の why が lease_expired |
 | T19 | 三値照合 | reconcile の done は証拠なしなら拒否／not_done は ready になり generation+1／unknown は状態据え置き |
 | T20 | 遷移表 | §1.9 の全セルを総当たりし、✗は終了コード1または3、許可されたものだけ成功する |
@@ -349,3 +351,48 @@ __pycache__/
 8. 全テストと `check_public.py` を実行し、HEAD との差分をレビューする（実装者とは別の担当が行う）。公開リポジトリへの push は本人承認の後。
 
 移植しないもの（軽量化）: Muse版の常駐・cron・detector・判定連鎖・クォータ管理・外部AI自動呼び出し。ChatGPT版は「台帳＋担当解決＋公開検査」に絞る。
+
+## 8. v2.1: Astra必須修正（2026-12-30）
+
+Astra の最大強度レビュー（NO-GO）の必須修正を次のとおり取り込んだ。仕様は上の各節に優先する。
+
+| 指摘 | 仕様 |
+|---|---|
+| P0-01 外部CLI | 段2/3にできるのは対応CLI（codex/claude/gemini）のみ。許可時に実行ファイルを realpath＋sha256＋サイズ/mtime/inode で固定し、HMAC署名（`private/settings.key`）付きで保存。実行時はPATHを再探索せず固定ファイルのみ起動し、sha256が違えば起動しない。手編集した段・工程は署名不一致で無効。版確認（--version）に失敗したら許可しない。設定の読み書きは `settings.lock` で排他。`exec` は台帳の running 作業（`--task`/`--token`）・作業の工程と担当（`cli:<name>`）・現在の担当解決・許可工程が全て一致したときだけ。引数は CLI ごとの完全一致の許可リスト。送信の前後を history（`exec_begin`/`exec_end`）に永続化し、同じ世代の再送はしない。タイムアウトは unknown（副作用不明）。`start` は `--role` 省略でも保存済みの工程で担当解決する。 |
+| P0-02 意味検証・移行・復旧 | done は証拠必須（スキーマ不変条件）。v1 は厳密判定（未知の要素・状態は読み飛ばさず拒否）。v1 の done は `legacy_unverified`。`restore` は .bak 原文を `ledger.restored-raw-*` に保全し、本体は revision+1・epoch+1・running/waiting を unknown へ隔離・旧トークン無効・`recovery.pending`（`reconcile` 後に `recovery-ack` するまで start 不可）。`import` は revision を巻き戻さず、破損/v1 の現行台帳には進めない。`--expect-rev` は確認できる全コマンドで確認し、確認できない更新コマンド（init/migrate/restore）は受け付けない。 |
+| P0-03 証拠・handoff | 作業IDは `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`。保存先は private 直下の専用ディレクトリ内（リンク拒否・既存は上書きしない）。証拠は読取中の変更・差し替え（O_NOFOLLOW・fstat照合）を拒否し、保護対象（台帳・設定・鍵）は証拠にできない。取り込んだ証拠は `imported` と印を付け、実体が無ければ MISSING。 |
+| P0-04 期限切れ・遅延 | 上の §1.7。waiting への返却は `--generation`/`--token`/`--handoff-id` を提示したら現行と一致が必要（手動受領は維持）。failed の同名再追加は拒否、取消し経由の再追加も試行回数を引き継ぐ。同名の active/done があれば旧作業の retry は拒否。 |
+| P0-05 公開検査 | gitリポジトリでは **インデックス（コミット予定の内容）** を git から直接読む（`--worktree` で作業ツリーを検査）。大きすぎる・バイナリ・非UTF-8・読めない・リンク・サブモジュール・git失敗・存在しない検査対象は PASS にせず NG（検査不能）。例外は `.publiccheck-allow` のインデックス内容の `rule|path|行のsha256|理由` のみ。 |
+| P0-06 トークン | `show`/`list`/`--json`/重複 add/export から `lease.token` を除外（発行する `start` の応答だけが返す）。export は running を unknown に変換し、handoff の照合値も除く。export 先に台帳・退避・ロック・設定・証拠/引き渡し置き場・スクリプトは指定できない。 |
+| P1-01 setup/診断 | install は事前検査（読取のみ）を先に行い、破損台帳・壊れた settings・旧パス衝突があれば設定を含め変更0件で停止。スクリプトは `sys.dont_write_bytecode` を設定し、通常起動でも診断は何も書かない。ロック待ちは9.5秒（起動込みで10秒以内に終了コード4）、ディレクトリ同期の失敗は終了コード5で報告（FSが非対応を明示する errno のみ許容）。 |
+
+終了コードに 5（置換済みだが永続化を確認できない／I/O失敗）を追加。
+
+## 第2回再レビュー（Astra）必須修正の取り込み（仕様は上の各節に優先する）
+
+| 指摘 | 仕様 |
+|---|---|
+| P0-01 遅延終了 | 送信開始時に (ledger_id, epoch, task, generation, 実行権tokenのsha256, exec_id) を固定し、終了記録は全て一致し未終了の同一 exec のときだけ現行へ反映。不一致は新世代・状態・lease・noteを変えず `exec_stale_end` と `private/exec/stale-*.json` に照合記録だけ残す。生存中の外部実行がある間の fail/done/wait/reconcile/cancel/retry/start/重複exec は状態変更なしで終了コード3。生存プロセスのない未終了 exec は unknown へ隔離する。 |
+| P0-01追加 実CLI | 実機CLIの版確認ネットワーク遮断・実行引数形状は未確認のため、**`roles.py exec` は既定で保留**（起動0回・台帳変更0件）。模擬CLIでの試験だけ、本人が `CHRONOS_EXEC_SIMULATION=1` を明示した場合に可（exec_begin に `simulation: true`）。AIが自分で設定してはならない。許可の署名に args を含め、起動直前に署名・固定ファイル・sha256・引数・担当・実行権・期限・世代を一括再確認。`--prompt-file` は保護対象とシンボリックリンクを拒否。認証失敗以外の非0終了は `failed`。 |
+| G-1〜G-3（Astra第5回） 確定記録 | 台帳本体・`.bak` と独立した `private/settled.json`（`chronos-settled-1`）を、台帳置換の**直前に先行更新**し、成功後に確定印（`committed_rev`）を付ける。作業ごとに世代・失敗回数・消費/失効済み承認ID・実行ID・元証拠（eid/op/path/snapshot/sha256/size）、確定行（done/cancelled の全行と `final_rev`）、業務キーごとの最大失敗回数、未解決の `recovery` を単調に保持する。`restore` は確定印済みの確定行を適用して done/cancelled を巻き戻さず、台帳に無い作業は unknown として取り戻し（取り戻せない行は `lost_tasks`）、失敗回数・世代の床を適用し（waiting 経由の3回目失敗でも 2回へ戻らない）、確定印前の確定行・確定記録の読取不能は未確定として隔離する。`import` は確定記録の続きでなければ（失敗回数・確定結果・承認消費・実行ID・証拠・世代の巻戻しや欠落）`.bak` のみ・台帳欠落でも拒否。元証拠の保護は台帳の登録と独立に確定記録でも判定し（export先拒否・復旧保留中も有効）、証拠には証拠ごとの識別子 `eid` を付け、取込・照合は eid → op → 内容の一対一対応（同一内容の複数証拠の欠落も拒否）。 |
+| G-2（Astra第5回） 未解決実行・消失作業 | `restore` は実行ロックの欠落（missing）で置換を止めないが、終了の確定が無い実行を `lost_execs` に残す。終了の確定は、永続終了記録の `ended_confirmed`・本人の個別確認（`confirm-<id>.json`）・履歴の `exec_ended_confirmed` だけ。timeout・終了確認不能（`unconfirmed_alive`）・`restored_final` の exec_end は根拠にならず、ロック欠落後は本人確認なしに reconcile/cancel/ack できない。再 `restore` は既存の `recovery`（隔離・`lost_execs`・`lost_tasks`）と確定記録の未解決情報を引き継ぐ。`recovery-ack` は消失作業を `--confirm-lost-task <ID>`、終了未確認の実行を `--confirm-lost-exec <ID>` で個別確認したときだけ解除する。 |
+| G-4（Astra第5回） 配布ツリー | `compare_trees` は配布ツリーの全階層で名前が `.git` のもの（ディレクトリ・ファイル・リンク）を検出し不合格にする。 |
+| P0-02 復旧・import | restore は .bak 原文を別名で保全し、running/waiting/unknown、未終了 exec、現行・退避台帳・exec記録・証拠・handoffに開始の痕跡がある作業、現行台帳が読めない場合の ready を全て unknown へ隔離。`recovery-ack` は照合（`reconcile --outcome done|not_done`）の記録が必須で、取消しだけでは解除できない。隔離中の unknown は照合前に cancel できない。import --replace は現行/.bak の実行中・未確定操作の消失・ready巻戻し・世代低下を拒否し、新しい epoch を発行する。台帳の意味検証（key と title/domain の一致、同一活動キーの重複稼働、handoff 世代）を行い、v1 の状態欠落は拒否する。 |
+| P0-03 handoff・証拠 | handoff メモは引渡しごとの独立ID名で O_EXCL 新規作成（上書きしない）。証拠ファイルは登録時に保持FDで再検証し、**検証済みの内容を `private/evidence/<task>-snap*.bin`（読取専用・新規作成）へ固定**して sha256/サイズの一致を確認してから登録（`snapshot`）。`verify` は元ファイルと写しの両方を、取込済みの絶対パスにも通常登録時と同じ条件で検証する。LEGACY は終了コード1。 |
+| P0-04 試行上限・遅延結果 | 活動キー単位で失敗数を持ち、`start`/`retry` の全入口で3回失敗後は `--new-approach` 必須（取消し→`add --again`でも引き継ぐ）。waiting への返却は現行の (--handoff-id と --generation)、--token、または `--manual-confirm --why`（5文字以上）が必須。書き換え系コマンドは入力検査で拒否される場合でも先に期限切れ回収を独立して確定する（`main()` で共通化、importも同様）。 |
+| P0-05 公開検査 | ignore の検証は検査対象（インデックスならステージ済み `.gitignore`、`--worktree` なら作業ツリーのもの）の内容だけで行い、ローカル除外設定・グローバル設定に依存しない。`.gitignore` が検査対象に無ければ NG。git無しツリーは読取不能ディレクトリ・リンクも検査不能NG。検査不能を例外で通しても検査不能件数に数える。禁止ディレクトリ判定は templates 例外より先。 |
+| P0-06 export | export 先に、台帳登録済みの証拠（元ファイルと写し）・保護対象は指定できない。持ち出しデータの絶対パス・実行者表記（pid@host）・noteのパスを最小化する。 |
+| P1-01 設定 | 不正な mode・非bool の fallback_ok・不正な固定先は変更0件で拒否（自動代替しない）。読取ロックはロックファイルを新規作成しない。 |
+
+## 第3回再々レビュー（Astra）必須修正の取り込み（仕様は上の各節に優先する）
+
+| 指摘 | 仕様 |
+|---|---|
+| P0-01 遅延結果・取消し競合 | 遅延（stale）判定後は照合記録だけを保存して終了コード3。結果本文は成功出力へ流さない。認証失敗による `unavailable` と `version` の書込みは、送信開始時の許可（grant_seq・署名・実行ファイルSHA）と現在の許可が同一のときだけ。起動直前の最終確認（署名・SHA・引数・担当解決・台帳）と実際の `Popen` を設定ロックを持ったまま行い、`revoke`/`allow`（同じ設定ロック）との確定順序を共通化。実行ロックのFDを子に継承し、実行親が失われても外部処理の終了まで再送を禁止。 |
+| P0-01追加 実CLI保留 | 実外部CLIは版確認を含め起動しない（`REAL_CLI_EXEC_VERIFIED=False` はソース固定値）。未検証CLIは段2以上へ昇格させず、`auto` でも選ばない。模擬モード（`CHRONOS_EXEC_SIMULATION=1`）は独立した模擬実行器で、`private/sim-bin/` 直下のデータ駆動の模擬仕様（JSON `chronos-sim-cli-1`・リンク不可・64KB以下・承認SHAと一致した生バイトを1回だけ読む）を、固定の専用ワーカーが空の環境・隔離オプションで解釈する形だけを起動でき（仕様の中身はシェルとして実行しない）、`signal_file` は新規作成のみ（既存ファイルは空でも拒否）、`mark_file` は模擬専用の印だけのファイルにしか追記しない。PATH上の実CLIは探さない。doctor は「模擬CLIのみ・実外部送信は保留」と表示し「実行可」と書かない。 |
+| P0-02 export巻戻し・復旧 | `import --replace` は、台帳ID・業務キー・全実行ID・試行・世代・確定済みdone/cancelled・証拠・履歴（rev/from/to/kind/exec_id）の前方一致で『現行の続き』であることを要求。生存中の外部実行があれば拒否（コード3）。`private/exec/begin-*.json`/`end-*.json` の永続記録と矛盾する置換は拒否。`.bak` だけからの import は restore と同等に ready を unknown へ隔離し recovery pending にする。復旧時、不完全な行を含む現行情報は読取不能として保守的に隔離し、確定済み（done/cancelled）は成果物の存在だけでは隔離しない。復旧解除の根拠は構造化した照合記録（`kind=reconcile`）のみで、理由文字列の接頭辞は使わない。 |
+| P0-03 証拠確定 | テキスト証拠も `O_EXCL`・0400 で新規作成（確認と作成の競合でも置換しない）。保存した写し・テキスト証拠は確定直前に再ハッシュし、台帳への確定に失敗したら削除（コード5＝置換済みの可能性は削除しない）。`verify` は確認したパスと開いた実体の同一性（inode/dev）と読取後のパス差し替えを検査。 |
+| P0-04 新しい方法 | 承認（`na_id`）は発行時の業務キー・試行番号に固定され、一回の `start` で消費（`na_consumed`）。識別子の無い自由記述は承認ではない。waiting→retry を挟んでも再利用できない。 |
+| P0-05 配布候補 | `check_public.py --release` は必須23ファイルの存在とignore設定をgitの有無にかかわらず確認。`--compare-dist DIR` は確定インデックス（または `--worktree`）と配布ツリーの一覧・SHA-256を照合（バイトコード・余分・欠落は不合格）。検査不能は例外にできず常に不合格。試験の `make_root` は公開予定ファイルを全件コピーする。 |
+| P0-06 export | 保存先の検査と書込みを台帳の排他ロック内で行う。持ち出し台帳は許可リストの項目だけを新規生成し、自由入力（`new_approach` 等）にも最小化を適用。相対の証拠パスは常に private 基準（リポジトリ基準の相対化はしない。リポジトリ内の証拠は `external/<名前>`）。 |
+| P1-01 設定・ロック | 補完前に不完全設定（modeの欠落・pinnedでassignee無し）を拒否（`fallback_ok` の欠落だけ最安全のfalseで補完）。cli の tier・roles・対応CLI・重複を意味検証。`start` は設定ロック→台帳ロックの順で担当解決から確定までを保持。全コマンドのロック待ちは単調時計の共有期限（9.5秒）で合計を制限（`command_budget`）。 |

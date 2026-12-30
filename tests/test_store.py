@@ -15,7 +15,7 @@ class StoreTests(Base):
         p.start(); self.addCleanup(p.stop)
 
     def leftovers(self):
-        ok = {"ledger.json", "ledger.json.bak", "ledger.lock"}
+        ok = {"ledger.json", "ledger.json.bak", "ledger.lock", "settled.json"}  # settled.json: 台帳と独立した確定記録（G-1）
         return [f for f in os.listdir(self.priv) if f not in ok]
 
     def test_T01_atomic_save(self):
@@ -77,7 +77,9 @@ class StoreTests(Base):
         t0 = time.monotonic()
         r = self.led("add", "blocked")
         self.assertEqual(r.returncode, 4)
-        self.assertLess(time.monotonic() - t0, 14)
+        dt = time.monotonic() - t0
+        self.assertGreaterEqual(dt, 9.5)  # 設計どおり約10秒は待つ
+        self.assertLess(dt, 12.0)         # 10秒+起動時間の範囲（14秒未満の緩い条件にしない）
         holder.kill(); holder.wait()
         self.assertEqual(self.ledger_file.read_bytes(), before)
 
@@ -127,7 +129,19 @@ class StoreTests(Base):
         self.ledger_file.write_bytes(b"{broken")
         r = self.led("restore", "--from-backup")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.ledger_file.read_bytes(), bak)
+        # 安全側: 本体は「実行再開を禁止した新しい世代」（revision+1, epoch+1, recovery pending）。
+        # バックアップの原文は別名 ledger.restored-raw-* に1バイトも変えず保全する。
+        raw = [f for f in os.listdir(self.priv) if f.startswith("ledger.restored-raw-")]
+        self.assertEqual(len(raw), 1)
+        self.assertEqual((self.priv / raw[0]).read_bytes(), bak)
+        old, now_ = json.loads(bak), self.data()
+        # 確定記録（台帳より先行して更新される）の世代を下回らない: 失われた本体の revision(=2) の次（3）になる（G-1）
+        self.assertEqual(now_["revision"], max(old["revision"], 2) + 1)
+        self.assertEqual(now_["epoch"], old.get("epoch", 0) + 1)
+        # .bak 後に追加された作業 b は、確定記録から unknown として取り戻される（消失させない。G-1/G-2）
+        self.assertEqual([t["title"] for t in now_["tasks"]], [t["title"] for t in old["tasks"]] + ["b"])
+        self.assertEqual([t["status"] for t in now_["tasks"] if t["title"] == "b"], ["unknown"])
+        self.assertTrue(now_["recovery"]["pending"])
         saved = [f for f in os.listdir(self.priv) if f.startswith("ledger.corrupt-")]
         self.assertEqual(len(saved), 1)
         self.assertEqual((self.priv / saved[0]).read_bytes(), b"{broken")

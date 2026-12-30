@@ -2,22 +2,34 @@
 import json, os, stat, unittest
 from helpers import Base, run
 
+SIM = "# CHRONOS-SIMULATED-CLI"  # 旧シェルスクリプト模擬の印（第4回修正以降は模擬モードでも拒否される）
+SIM_FORMAT = "chronos-sim-cli-1"  # データ駆動模擬CLI仕様の形式
+
 
 class RolesBase(Base):
     def setUp(self):
         super().setUp()
-        self.bin = self.tmp / "bin"; self.bin.mkdir()
+        # 模擬CLI仕様は private/sim-bin/ に置く（模擬実行器はデータ駆動JSON仕様のみ受け付け、任意シェルは起動しない。Astra P0-01追加）
+        self.bin = self.priv / "sim-bin"; self.bin.mkdir(parents=True)
         self.mark = self.tmp / "mark.log"
         self.base_path = os.environ.get("PATH", "")
 
-    def fake_cli(self, name="codex", out="fake 1.0"):
+    def sim_spec(self, name="codex", mark=True, **fields):
+        spec = {"format": SIM_FORMAT}
+        if mark:
+            spec["mark_file"] = str(self.mark)
+        spec.update(fields)
         p = self.bin / name
-        p.write_text(f"#!/bin/sh\necho \"$*\" >> \"$FAKE_MARK\"\necho '{out}'\n")
-        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        p.write_text(json.dumps(spec), encoding="utf-8")
+        return p
+
+    def fake_cli(self, name="codex", out="fake 1.0"):
+        return self.sim_spec(name, version=out, stdout=out + "\n")
 
     @property
     def env(self):
-        return {"PATH": f"{self.bin}{os.pathsep}{self.base_path}", "FAKE_MARK": str(self.mark)}
+        # 模擬CLIでの試験のため、本人（テスト）が模擬実行を明示する。実外部CLIの exec は既定で保留（Astra P0-01追加）
+        return {"PATH": f"{self.bin}{os.pathsep}{self.base_path}", "FAKE_MARK": str(self.mark), "CHRONOS_EXEC_SIMULATION": "1"}
 
     def roles(self, *a, env=None):
         return run("roles.py", *a, private=self.priv, env=env or self.env)
@@ -32,6 +44,20 @@ class RolesBase(Base):
     def allow3(self, role="review", name="codex"):
         r = self.roles("allow", name, "--tier", "3", "--roles", role, "--ack-external-send", "--ack-billing")
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def led_env(self, *a):
+        return run("ledger.py", *a, private=self.priv, env=self.env)
+
+    def running_task(self, role="review", title=None):
+        """台帳に作業を追加して --role 付きで start。(id, token)。担当は現在の解決結果（owner）。"""
+        self.led_env("init")
+        tid = json.loads(self.led_env("add", title or f"exec task {os.urandom(2).hex()}", "--json").stdout)["task"]["id"]
+        r = self.led_env("start", tid, "--role", role, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return tid, json.loads(r.stdout)["task"]["lease"]["token"]
+
+    def exec_cli(self, name, role, tid, tok, pf, *extra):
+        return self.roles("exec", name, "--role", role, "--task", tid, "--token", tok, "--prompt-file", str(pf), *extra)
 
 
 class CliTierTests(RolesBase):
@@ -57,21 +83,24 @@ class CliTierTests(RolesBase):
         # 段2: --version のみ
         self.assertEqual(self.roles("allow", "codex", "--tier", "2").returncode, 0)
         self.assertEqual(self.marks(), ["--version"])
-        # 段2では exec 不可
+        # 段2では exec 不可（exec は台帳の running 作業に連動する: --task/--token が必須）
         pf = self.tmp / "p.txt"; pf.write_text("do it")
-        self.assertEqual(self.roles("exec", "codex", "--role", "review", "--prompt-file", str(pf)).returncode, 1)
+        tid, tok = self.running_task("review")
+        self.assertEqual(self.exec_cli("codex", "review", tid, tok, pf).returncode, 1)
         self.assertEqual(self.marks(), ["--version"])
-        # 段3
+        # 段3（許可は固定した実行ファイルへの署名付き記録になる）
         self.allow3("review")
-        self.assertEqual(self.roles("exec", "codex", "--role", "implement", "--prompt-file", str(pf)).returncode, 1)
-        r = self.roles("exec", "codex", "--role", "review", "--prompt-file", str(pf))
+        tid, tok = self.running_task("review")
+        self.assertEqual(self.exec_cli("codex", "implement", tid, tok, pf).returncode, 1)
+        r = self.exec_cli("codex", "review", tid, tok, pf)
         self.assertEqual(r.returncode, 0, r.stderr)
         # login/auth 系の引数は段3でも呼ばない
         s = json.loads((self.priv / "settings.json").read_text())
         s["cli"]["codex"]["args"] = ["login"]
         (self.priv / "settings.json").write_text(json.dumps(s))
+        tid2, tok2 = self.running_task("review")
         n = len(self.marks())
-        self.assertEqual(self.roles("exec", "codex", "--role", "review", "--prompt-file", str(pf)).returncode, 1)
+        self.assertEqual(self.exec_cli("codex", "review", tid2, tok2, pf).returncode, 1)
         self.assertEqual(len(self.marks()), n)
         for m in self.marks():
             self.assertNotIn("login", m); self.assertNotIn("auth", m)
@@ -86,11 +115,12 @@ class CliTierTests(RolesBase):
         self.assertEqual(sh["review"]["assignee"], "chatgpt")
 
     def test_auth_failure_marks_unavailable(self):
-        p = self.bin / "codex"
-        p.write_text("#!/bin/sh\necho 'Error: not logged in' >&2\nexit 1\n"); p.chmod(0o755)
+        # --version は成功（版確認に失敗するCLIは許可されない）。実行本体は未ログインで失敗する
+        self.sim_spec("codex", version="fake 1.0", stderr="Error: not logged in\n", rc=1)
         self.allow3("review")
         pf = self.tmp / "p.txt"; pf.write_text("x")
-        r = self.roles("exec", "codex", "--role", "review", "--prompt-file", str(pf))
+        tid, tok = self.running_task("review")
+        r = self.exec_cli("codex", "review", tid, tok, pf)
         self.assertEqual(r.returncode, 1); self.assertIn("unavailable", r.stderr)
         _, sh = self.show()
         self.assertEqual(sh["review"]["assignee"], "chatgpt")
@@ -157,11 +187,15 @@ class ResolveTests(RolesBase):
         self.assertEqual(t["status"], "waiting")
         self.assertEqual(t["owner"], "external:muse")
         self.assertIsNone(t["lease"])
-        memo = self.priv / "handoff" / f"{tid}.md"
+        memo_rel = t["handoff"]["path"]
+        self.assertNotIn(tid, memo_rel)  # 作業IDをファイル名に直接使わない
+        memo = self.priv / memo_rel
         self.assertTrue(memo.is_file())
         self.assertIn(tid, memo.read_text())
         self.assertEqual(self.marks(), [])  # 外部への送信（CLI起動）なし
-        r = run("ledger.py", "done", tid, "--evidence-text", "result file returned by hand", private=self.priv)
+        hid, gen = t["handoff"]["id"], str(t["handoff"]["generation"])
+        r = run("ledger.py", "done", tid, "--handoff-id", hid, "--generation", gen,
+                "--evidence-text", "result file returned by hand", private=self.priv)
         self.assertEqual(r.returncode, 0, r.stderr)
 
 

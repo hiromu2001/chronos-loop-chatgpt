@@ -228,8 +228,10 @@ class TransitionTests(Base):
     def test_waiting_done_needs_evidence_no_token(self):
         self.init(); tid = self.add("w"); tok = self.start(tid)
         self.led("wait", tid, "--token", tok)
-        self.assertEqual(self.led("done", tid).returncode, 1)
-        self.assertEqual(self.led("done", tid, "--evidence-text", "handed back result file").returncode, 0)
+        self.assertEqual(self.led("done", tid).returncode, 3)  # 識別子も明示確認も無しは拒否
+        self.assertEqual(self.led("done", tid, "--manual-confirm", "--why", "本人が結果を手動受領確認").returncode, 1)  # 証拠なし
+        self.assertEqual(self.led("done", tid, "--manual-confirm", "--why", "本人が結果を手動受領確認",
+                                  "--evidence-text", "handed back result file").returncode, 0)
 
 
 class MigrationTests(Base):
@@ -292,9 +294,17 @@ class ExportImportTests(Base):
         r = run("ledger.py", "import", str(out), private=priv3)
         self.assertEqual(r.returncode, 1)
         self.assertEqual((priv3 / "ledger.json").read_bytes(), before)
+        # 安全側更新（Astra再々P0-02）: 別台帳IDの非空台帳は --replace でも置換しない（現行の作業履歴が消えるため）。
+        # 本人が現行の ledger.json / .bak を手で退避した後に取り込む
         r = run("ledger.py", "import", str(out), "--replace", private=priv3)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual((priv3 / "ledger.json").read_bytes(), before)
+        moved = self.tmp / "moved-away"; moved.mkdir()
+        for nm in ("ledger.json", "ledger.json.bak"):
+            if (priv3 / nm).exists():
+                (priv3 / nm).rename(moved / nm)
+        r = run("ledger.py", "import", str(out), private=priv3)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len([f for f in os.listdir(priv3) if f.startswith("ledger.replaced-")]), 1)
         self.assertEqual(json.loads((priv3 / "ledger.json").read_text())["ledger_id"], orig["ledger_id"])
 
 

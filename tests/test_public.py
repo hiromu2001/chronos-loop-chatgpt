@@ -1,5 +1,5 @@
 """T35-T38: 公開除外・記載と実装の一致。"""
-import re, subprocess, unittest
+import hashlib, re, subprocess, unittest
 from helpers import Base, REPO, run
 
 
@@ -31,8 +31,15 @@ class PublicTests(Base):
         r = run("check_public.py", "--tree", root, root=root)
         self.assertEqual(r.returncode, 1)
         self.assertIn("token:ghp_", r.stdout)
-        # allow で除外できる
+        # 例外は「ルール・パス・行のsha256・理由」を束縛した行だけ（旧形式 path:行番号 は無効）
+        line = "key=" + "ghp_" + "a" * 30
+        h = hashlib.sha256(line.encode()).hexdigest()
         (root / ".publiccheck-allow").write_text("notes.txt:1:test fixture\n")
+        git(root, "add", ".publiccheck-allow")
+        r = run("check_public.py", "--tree", root, root=root)
+        self.assertEqual(r.returncode, 1)
+        (root / ".publiccheck-allow").write_text(f"token:ghp_|notes.txt|{h}|test fixture\n")
+        git(root, "add", ".publiccheck-allow")
         r = run("check_public.py", "--tree", root, root=root)
         self.assertEqual(r.returncode, 0, r.stdout)
 
