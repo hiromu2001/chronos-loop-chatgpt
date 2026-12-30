@@ -275,6 +275,9 @@ class ExecG2(ExecBase):
         self.assertEqual(len(self.launches()), 1)
         # 本人が終了を個別確認して照合した後は解除できる
         r = self.led_env("reconcile", tid, "--outcome", "not_done", "--confirm-exec-ended", "--why", "外部処理の終了を確認した")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # GP-05: 終了確認だけでは操作未成立の証明にならない
+        r = self.led_env("reconcile", tid, "--outcome", "not_done", "--confirm-exec-ended", "--why", "外部処理の終了を確認した",
+                         "--confirmed-by", "reviewer-1", "--evidence-text", "provider console shows no request")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         r = self.led_env("recovery-ack", "--why", "照合と終了確認が済んだ")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

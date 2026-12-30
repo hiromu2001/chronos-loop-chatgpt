@@ -260,7 +260,7 @@ __pycache__/
 `scripts/check_public.py [--tree DIR]`（既定はリポジトリ。git が無い ZIP 展開先なども `--tree` で検査できる）:
 1. **追跡ファイル**（`git ls-files`、git が無ければ `--tree` 以下の全ファイル）のうち、上の拒否パターンに当たるものがあれば NG。
 2. **ステージ済み**（`git diff --cached --name-only`）にも同じ検査をかける。
-3. **内容**: 追跡テキストを走査し、メールアドレス（`noreply@` と `example.com` は除く）・`sk-`/`ghp_`/`github_pat_`/`AKIA`/`xox[bp]-` 形式のトークン・`/home/<実名>/` 形式の絶対パス・`-----BEGIN .*PRIVATE KEY` が見つかれば NG。誤検出は `.publiccheck-allow`（パス:行番号:理由）で除外し、この許可ファイル自体は公開してよい。
+3. **内容**: 追跡テキストを走査し、メールアドレス（`noreply@` と `example.com` は除く）・`sk-`/`ghp_`/`github_pat_`/`AKIA`/`xox[bp]-` 形式のトークン・`/home/<実名>/` 形式の絶対パス・`-----BEGIN .*PRIVATE KEY` が見つかれば NG。誤検出は `.publiccheck-allow` に `rule|path|行のsha256|理由`（行番号ではなく行内容のSHA-256。理由必須）で書いて除外し、この許可ファイル自体は公開してよい。ファイル丸ごと・ディレクトリ丸ごと・検査の無効化・検査不能の例外は認めない。`--release` はコミットメタデータ（未公開コミットの作者・コミッター・Co-authored-by のメールが noreply であること）も検査する（PUB-01。公開済みの履歴は書き換えず注記、`--strict-history` でNG）。
 4. **ignore の効き確認**: `git check-ignore` で `private/x`、`ledger.json`、`a.sqlite-wal`、`config/domains.local.json` がすべて無視されることを確かめる（.gitignore の書き換えミス検出）。
 5. 終了コードは、NGがあれば1。setup の doctor から呼ぶ。pre-commit フックは `--install-hook` で本人が選んだときだけ入れる（自動では入れない）。
 

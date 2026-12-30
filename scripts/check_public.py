@@ -7,11 +7,14 @@
 - gitの無いディレクトリ（配布用ツリー）: ファイルを走査する。
 検査不能（大きすぎる・読めない・UTF-8でない/バイナリ・リンク・git失敗）は PASS にせず NG として理由を表示する。
 検査不能は例外にできない（公開判定は検査不能0件が条件）。
-例外: `.publiccheck-allow`（インデックス上の内容）に `rule|path|行のsha256|理由` を書いた内容の行だけが除外される。
+例外: `.publiccheck-allow`（インデックス上の内容）に `rule|path|行のsha256|理由` を書いた内容の行だけが除外される（行番号ではなく行内容のsha256で結び付く）。
 
 公開前の確定検査（P0-05）:
   --release         公開予定の必須ファイルが全て揃っていること・.gitignore のignore設定を、gitの有無にかかわらず確認する
   --compare-dist D  検査したツリー（確定インデックス／作業ツリー）と配布ツリー D のファイル一覧とSHA-256が一致することを確認する
+  （--release ではコミットメタデータも検査する: 未公開コミットの作者・コミッターのメールが noreply でなければ NG。
+    既に公開済み（リモート追跡ブランチから到達可能）の履歴は書き換えない方針のため、既定は注記のみ。
+    公開済み履歴も NG にするには --strict-history。次のコミットの署名は --check-ident で検査できる）
 """
 import sys
 sys.dont_write_bytecode = True
@@ -45,7 +48,8 @@ REQUIRED_FILES = (".gitignore", ".publiccheck-allow", "AGENTS.md", "DESIGN_V2.md
                   "scripts/check_public.py", "scripts/clcore.py", "scripts/ledger.py", "scripts/roles.py",
                   "scripts/setup_chatgpt.py", "templates/domains.example.json", "templates/settings.example.json",
                   "tests/helpers.py", "tests/test_hardening.py", "tests/test_ledger.py", "tests/test_public.py",
-                  "tests/test_rereview2.py", "tests/test_rereview5.py", "tests/test_rereview6.py", "tests/test_rereview7.py", "tests/test_rereview8.py", "tests/test_roles.py", "tests/test_setup.py", "tests/test_store.py")
+                  "tests/test_rereview2.py", "tests/test_rereview5.py", "tests/test_rereview6.py", "tests/test_rereview7.py", "tests/test_rereview8.py", "tests/test_roles.py", "tests/test_setup.py", "tests/test_store.py",
+                  "tests/test_workflow_regressions.py", "tests/test_astra_review_regressions.py")
 # GIT_* 環境変数（GIT_INDEX_FILE・GIT_DIR 等）で別インデックス・別リポジトリを検査させる迂回を防ぐため全て除去し、必要分のみ明示する
 GIT_ENV = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                GIT_OPTIONAL_LOCKS="0", LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
@@ -143,6 +147,83 @@ def scan_text(rel, text, allow, used=None):
                 continue
             out.append(f"{rel}:{no}: {kind}  [例外にする場合: {ALLOW_NAME} に `{kind}|{rel}|{h}|<理由>`]")
     return out
+
+
+# ---------- コミットメタデータ（PUB-01） ----------
+def is_public_email(email):
+    """公開してよい署名用メールか。noreply（GitHubの users.noreply.github.com を含む）と example.com 系だけ。"""
+    e = (email or "").strip().lower()
+    if not e or "@" not in e:
+        return False
+    dom = e.rsplit("@", 1)[1]
+    return e.startswith("noreply@") or dom == "users.noreply.github.com" or dom == "example.com" or dom.endswith(".example.com")
+
+
+def mask_email(email):
+    """検査結果に実メールを再掲しない（先頭1文字とドメインだけ）。"""
+    local, _, dom = (email or "").partition("@")
+    return (local[:1] + "***@" + dom) if dom else "***"
+
+
+def commit_meta(tree, strict_history=False):
+    """(ng, notes)。HEAD から到達できる全コミットの作者・コミッター・メッセージ中のメール（Co-authored-by 等）を調べる。
+    - 未公開（リモート追跡ブランチから到達できない）コミットに noreply でないメールがあれば NG。
+    - 公開済みコミットは履歴を書き換えない方針のため注記にとどめる（strict_history=True で NG）。
+    git が使えない・コミットが無い場合は検査対象なし（NGにしない）。氏名は機械判定できないため検査しない。"""
+    ng, notes = [], []
+    try:
+        r = git(tree, "log", "--no-mailmap", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e", "HEAD")
+    except OSError as e:
+        return [f"検査不能: コミットメタデータを読めません: {e}"], notes
+    if r.returncode != 0:
+        notes.append("コミットメタデータ: コミットが無い（検査対象なし）")
+        return ng, notes
+    unpublished = set()
+    r2 = git(tree, "rev-list", "HEAD", "--not", "--remotes")
+    if r2.returncode != 0:
+        return ["検査不能: 未公開コミットを判定できません（git rev-list失敗）"], notes
+    unpublished = set(r2.stdout.decode("utf-8", "replace").split())
+    bad_pub, bad_unpub, total = [], [], 0
+    for rec in r.stdout.decode("utf-8", "replace").split("\x1e"):
+        rec = rec.strip("\n")
+        if not rec:
+            continue
+        sha, ae, ce, body = (rec.split("\x1f", 3) + ["", "", ""])[:4]
+        total += 1
+        emails = {ae, ce} | {m.group(0) for m in EMAIL.finditer(body)}
+        bad = sorted(mask_email(x) for x in emails if x and not is_public_email(x.strip("<>")))
+        if bad:
+            (bad_unpub if sha in unpublished else bad_pub).append((sha[:7], bad))
+    for sha7, bad in bad_unpub:
+        ng.append(f"コミット署名: {sha7} に noreply でないメールがあります（{', '.join(bad)}）。未公開なので公開前に署名を noreply へ直してください")
+    if bad_pub:
+        listing = ", ".join(x[0] for x in bad_pub)
+        msg = (f"コミット署名: 公開済みの {len(bad_pub)} 件（{listing}）に noreply でないメールがあります（PUB-01）。"
+               "履歴は書き換えません。本人の公開意図の確認、または履歴への対応が必要です")
+        if strict_history:
+            ng.append(msg)
+        else:
+            notes.append(msg + "（--strict-history で NG 扱い）")
+    notes.append(f"コミットメタデータ: {total} 件を検査（未公開 {len(unpublished)} 件）")
+    return ng, notes
+
+
+def check_ident(tree):
+    """(ng, notes)。次のコミットで使われる作者・コミッターのメールが noreply か。設定済みの git 設定・環境変数を読む。"""
+    ng, notes = [], []
+    for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        try:
+            r = subprocess.run(["git", "-C", str(tree), "var", var], capture_output=True, text=True,
+                               env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", LC_ALL="C"))
+        except OSError as e:
+            return [f"検査不能: git を実行できません: {e}"], notes
+        m = re.search(r"<([^>]*)>", r.stdout) if r.returncode == 0 else None
+        if not m:
+            notes.append(f"署名: {var} が未設定（コミット時に設定が必要）")
+        elif not is_public_email(m.group(1)):
+            ng.append(f"署名: 次のコミットの {var} が noreply ではありません（{mask_email(m.group(1))}）。"
+                      "公開用の noreply アドレスを git config user.email に設定してください")
+    return ng, notes
 
 
 class Report:
@@ -292,13 +373,13 @@ def read_worktree_file(path):
         return None, f"読めない: {e.strerror}"
 
 
-def check(tree, worktree=False, release=False):
+def check(tree, worktree=False, release=False, strict_history=False):
     """returns (ng_list, notes)。ng は NG と検査不能の両方（検査不能も PASS にしない）。"""
-    rep = check_full(tree, worktree=worktree, release=release)
+    rep = check_full(tree, worktree=worktree, release=release, strict_history=strict_history)
     return rep.ng, rep.notes
 
 
-def check_full(tree, worktree=False, release=False, plain_scan=False):
+def check_full(tree, worktree=False, release=False, plain_scan=False, strict_history=False):
     """検査して Report を返す。release=True なら必須ファイル全件の存在と .gitignore のignore設定を、gitの有無にかかわらず要求する。
     plain_scan=True（配布ツリー）では git の ignore を信用せず全ファイルを走査する（ignore対象の秘密ファイルを隠させない）。"""
     tree = Path(tree).resolve()
@@ -384,6 +465,13 @@ def check_full(tree, worktree=False, release=False, plain_scan=False):
             rep.ng.append(f"公開予定の必須ファイルが検査対象に無い: {f}")
         if not missing:
             rep.notes.append(f"必須ファイル {len(REQUIRED_FILES)} 件を確認")
+    if release and use_git:  # 公開前の確定検査ではコミットメタデータ（署名メール）も対象にする（PUB-01）
+        mng, mnotes = commit_meta(tree, strict_history=strict_history)
+        for x in mng:
+            if x.startswith("検査不能"):
+                rep.unscannable += 1
+        rep.ng.extend(mng)
+        rep.notes.extend(mnotes)
     rep.notes.append(f"検査済み {rep.scanned} 件 / 検査不能 {rep.unscannable} 件 / 検査対象ファイル {len(items)} 件")
     return rep
 
@@ -398,10 +486,10 @@ def find_empty_dirs(root):
     return sorted(out)
 
 
-def compare_trees(tree, dist, worktree=False):
+def compare_trees(tree, dist, worktree=False, strict_history=False):
     """(ng_list, notes)。検査対象（確定インデックスまたは作業ツリー）と配布ツリーを --release 相当で検査し、
     ファイル一覧とSHA-256が完全に一致することを確認する。"""
-    a = check_full(tree, worktree=worktree, release=True)
+    a = check_full(tree, worktree=worktree, release=True, strict_history=strict_history)
     b = check_full(dist, worktree=True, release=True, plain_scan=True)
     ng = list(a.ng) + [f"配布ツリー: {x}" for x in b.ng]
     for rel in find_git_entries(dist):
@@ -421,7 +509,7 @@ def compare_trees(tree, dist, worktree=False):
     return ng, notes
 
 
-HOOK = "#!/bin/sh\npython3 scripts/check_public.py || exit 1\n"
+HOOK = "#!/bin/sh\npython3 scripts/check_public.py --check-ident || exit 1\n"
 
 
 def install_hook(tree):
@@ -443,13 +531,18 @@ def main(argv=None):
     ap.add_argument("--install-hook", action="store_true", help="pre-commitフックを入れる（本人が選んだときだけ）")
     ap.add_argument("--release", action="store_true", help="公開前の確定検査: 必須ファイル全件の存在とignore設定をgitの有無にかかわらず要求する")
     ap.add_argument("--compare-dist", metavar="DIR", help="検査対象と配布ツリーDIRのファイル一覧・SHA-256の一致を確認する（--release を含む）")
+    ap.add_argument("--strict-history", action="store_true", help="公開済みの履歴に noreply でないメールがあれば NG にする（--release / --compare-dist で有効）")
+    ap.add_argument("--check-ident", action="store_true", help="次のコミットの作者・コミッターのメールが noreply か（git設定・環境変数）も検査する")
     a = ap.parse_args(argv)
     if a.install_hook:
         return install_hook(a.tree)
     if a.compare_dist:
-        ng, notes = compare_trees(a.tree, a.compare_dist, worktree=a.worktree)
+        ng, notes = compare_trees(a.tree, a.compare_dist, worktree=a.worktree, strict_history=a.strict_history)
     else:
-        ng, notes = check(a.tree, worktree=a.worktree, release=a.release)
+        ng, notes = check(a.tree, worktree=a.worktree, release=a.release, strict_history=a.strict_history)
+    if a.check_ident:
+        ing, inotes = check_ident(a.tree)
+        ng, notes = list(ng) + ing, list(notes) + inotes
     for n in notes:
         print("注:", n)
     if ng:

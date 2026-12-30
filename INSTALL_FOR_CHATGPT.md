@@ -80,8 +80,13 @@ python3 scripts/check_public.py --compare-dist <配布ツリー>
 - 外部実行の開始・終了は台帳とは別に `private/exec/begin-*.json` / `end-*.json` へ永続記録され、`import --replace` は、生存中の外部実行がある間は拒否（コード3）、台帳が現行の『続き』（同じ台帳ID・履歴の前方一致・確定済みdone・試行数・実行IDを保持）でなければ拒否します（古いexportで実行履歴・完了・失敗回数は戻せません）。別の台帳へ置換する場合は、本人が現行の `ledger.json` と `.bak` を退避してから取り込みます。
 - 新しい方法（`--new-approach`）の承認は、業務キーと試行番号に固定され、一回の開始で消費されます（再利用できません）。
 - `show`/`list`/`export` は実行権トークンを出力しません（`start` の応答だけが返します）。`export --out` は台帳登録済みの証拠ファイルも上書きできません。
-- `verify` は未検証の旧証拠（LEGACY）のみでも終了コード1を返し、`--json` では `status: "LEGACY"` / `verified: false` で区別します。
-- `check_public.py` はコミット予定の内容（git index）とステージ済み `.gitignore` を検査し、検査不能なものは例外にできず NG にします（公開判定は検査不能0件）。例外は `.publiccheck-allow` に `rule|path|行のsha256|理由` で書きます（NG行に書き方が出ます）。公開前は、確定インデックス（`--release`）・作業ツリー（`--release --worktree`）・配布ツリー（`--compare-dist <DIR>`：一覧とSHA-256の一致、必須ファイル全件、バイトコード0）を全て実行します。
+- `verify` は未検証の旧証拠（LEGACY）のみでも終了コード1を返し、`--json` では `status: "LEGACY"` / `verified: false` で区別します。検証対象（証拠を持つ作業）が0件のときは終了コード0のまま `verified: false` / `status: "NO_TARGETS"` を返し、「不一致が無い」ことを「検証に成功した」と扱いません。`--json` には `target_count`（検証対象の作業数）・`verified_count`（全証拠が実在・一致した作業数）・`unverified_count`・`unknown_count`（結果不明の作業数）を別々に返します。`setup_chatgpt.py --check` の「証拠」も、検証対象が無ければ UNKNOWN（未検証）で、「実在・一致」とは表示しません。
+- `reconcile --outcome not_done` は、未実行と判断した理由 `--why`（5文字以上）が必須です。**外部実行を伴う作業**では、さらに操作が成立していないと確認した人 `--confirmed-by` と、その根拠 `--evidence-file`/`--evidence-text` が必須で（根拠は作業の証拠として保存され、履歴に `basis_task`・`basis_generation`・`basis_exec_ids`・`basis_evidence`・`confirmed_at`・`confirmed_by`・`not_performed_confirmed` が固定されます）、不足なら unknown のまま何も書きません。外部処理の終了確認（`--confirm-exec-ended`）と操作未成立の確認は別物で、前者だけでは not_done にできません。
+- 匿名化で業務キーが変わる作業（個人パスを含むタイトル等）を `export`→`import` した移行先では、元のタイトルで `add` しても、匿名化された移行済みの未解決作業（ready/running/waiting/unknown/failed）と同一の可能性があるため自動では新規作成しません（終了コード1）。同じ作業ならそのIDを使い、別の作業なら `add --confirm-distinct --why <確認内容>`（履歴に `distinct_from` として固定）を付けます。完了・取消し済みの場合は `--again` が必要です。
+- `export` の匿名化は `/home/<利用者名>` を、英数字以外（日本語など）・大文字小文字違い（`/HOME/`）・末尾に区切りが無い形も含めて、タイトル・分野・注記・履歴・証拠テキストなど持ち出す全テキスト項目で `/home/<user>` へ置き換えます。
+- `recovery-ack` で個別確認した作業ID・実行ID（`recovery.lost_confirmed`）と、解決済みの復旧履歴（`recovery.resolved`。解除時刻・理由・確認したID）は export/import で保持され、後の `restore`/`import` でも消えません。過去の確認は、新しい復旧の確認として再利用されません（IDごとに `--confirm-lost-*` を付け直します）。
+- `roles.py show` / `ledger.py start` は、担当として選択できるか（`selectable`）と、モデル利用枠・応答可否の実測状態（`model_quota`。現行版は `unmeasured`＝未計測）を別項目で返します。選択できることは、モデルが今応答できることを意味しません。
+- `check_public.py` はコミット予定の内容（git index）とステージ済み `.gitignore` を検査し、検査不能なものは例外にできず NG にします（公開判定は検査不能0件）。例外は `.publiccheck-allow` に `rule|path|行のsha256|理由` で書きます（NG行に書き方が出ます）。`--release` はコミットメタデータも検査し、未公開コミットの作者・コミッター・Co-authored-by のメールが noreply でなければ NG です（公開済みの履歴は書き換えず注記。`--strict-history` で NG 扱い。`--check-ident` で次のコミットの署名も検査）。公開前は、確定インデックス（`--release`）・作業ツリー（`--release --worktree`）・配布ツリー（`--compare-dist <DIR>`：一覧とSHA-256の一致、必須ファイル全件、バイトコード0）を全て実行します。
 
 ## export/import の同一性の保証範囲
 - title/domain はそれぞれ正規化したペアで識別します。従来の区切り文字形式の v2 台帳も読み込めますが、新形式から旧版へのダウングレードはサポートしません。

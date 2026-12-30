@@ -108,7 +108,7 @@ class LeaseTests(LedgerBase):
         self.expire()
         t = self.task(self.tid)
         self.assertEqual(t["status"], "unknown")
-        self.assertEqual(self.code("reconcile", self.tid, "--outcome", "not_done"), 0)
+        self.assertEqual(self.code("reconcile", self.tid, "--outcome", "not_done", "--why", "結果物が無いことを確認した"), 0)
         tok_b = self.start(self.tid)
         self.assertNotEqual(tok_b, self.tok)
         before = self.ledger_file.read_bytes()
@@ -138,7 +138,7 @@ class LeaseTests(LedgerBase):
         self.assertEqual(self.code("reconcile", self.tid, "--outcome", "unknown", "--why", "まだ不明"), 0)
         t = self.task(self.tid); self.assertEqual(t["status"], "unknown")
         g = t["generation"]
-        self.assertEqual(self.code("reconcile", self.tid, "--outcome", "not_done"), 0)
+        self.assertEqual(self.code("reconcile", self.tid, "--outcome", "not_done", "--why", "結果物が無いことを確認した"), 0)
         t = self.task(self.tid)
         self.assertEqual((t["status"], t["generation"]), ("ready", g + 1))
         tid2 = self.add("second")
@@ -181,7 +181,7 @@ class TransitionTests(Base):
         a = [cmd, tid]
         if cmd in ("wait", "fail") and tok: a += ["--token", tok]
         if cmd == "done": a += (["--token", tok] if tok else []) + ["--evidence-text", "complete evidence"]
-        if cmd == "reconcile": a += ["--outcome", "not_done"]
+        if cmd == "reconcile": a += ["--outcome", "not_done", "--why", "結果物が無いことを確認した"]
         if cmd == "cancel": a += ["--why", "no longer needed"]
         return a
 

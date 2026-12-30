@@ -219,12 +219,46 @@ def _validate_history_entry(h):
         opt(k, lambda v: isinstance(v, str) and ID_RE.match(v) is not None, "の形式が不正")
     for k in ("exe_sha256", "prompt_sha256", "out_sha256"):
         opt(k, lambda v: isinstance(v, str) and SHA_RE.match(v) is not None, "の形式が不正")
-    for k in ("simulation", "stale", "exec_ended_confirmed", "restored"):
+    opt("basis_generation", lambda v: _isint(v) and v >= 0, "は0以上の整数が必要")
+    for k in ("confirmed_at", "confirmed_by"):
+        opt(k, lambda v: isinstance(v, str), "は文字列が必要")
+    opt("basis_task", lambda v: isinstance(v, str) and ID_RE.match(v) is not None, "の形式が不正")
+    for k in ("distinct_from", "basis_exec_ids", "basis_evidence"):
+        opt(k, lambda v: isinstance(v, list) and all(isinstance(x, str) and ID_RE.match(x) for x in v), "はID文字列の配列が必要")
+    for k in ("simulation", "stale", "exec_ended_confirmed", "restored", "not_performed_confirmed"):
         opt(k, lambda v: isinstance(v, bool), "は真偽値が必要")
     opt("argv", lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
         "は文字列の配列が必要")
     opt("na_revoked", lambda v: isinstance(v, list)
         and all(isinstance(x, str) and ID_RE.match(x) for x in v), "はID文字列の配列が必要")
+
+def _validate_recovery_confirmed(lc, label):
+    """復旧時に個別確認したID。{"execs":[実行ID], "tasks":[作業ID]} だけを認める（GP-06）。"""
+    if lc is None:
+        return
+    _req(isinstance(lc, dict) and set(lc) <= {"execs", "tasks"}, f"{label} 不正")
+    for k in ("execs", "tasks"):
+        _req(isinstance(lc.get(k, []), list) and all(isinstance(x, str) and ID_RE.match(x) for x in lc.get(k, [])), f"{label}.{k} 不正")
+
+RECOVERY_SUMMARY_KEYS = ("at", "restored_revision", "cleared", "why", "quarantined", "reconciled", "lost_execs", "lost_tasks", "lost_confirmed")
+
+def recovery_resolved_history(*recs):
+    """解決済みの復旧履歴（未解決の pending と分離して持つ）。新しい復旧操作（restore/import）が recovery を作り直しても、
+    過去の解除記録（解除時刻・理由・個別確認したID）を消さないために使う（GP-06）。重複は取り除く。"""
+    out, seen = [], set()
+    def push(row):
+        k = json.dumps(row, sort_keys=True, ensure_ascii=False)
+        if k not in seen:
+            seen.add(k); out.append(row)
+    for r in recs:
+        if not isinstance(r, dict):
+            continue
+        for row in r.get("resolved", []) or []:
+            if isinstance(row, dict):
+                push(json.loads(json.dumps(row)))
+        if not r.get("pending") and r.get("cleared"):
+            push({k: json.loads(json.dumps(r[k])) for k in RECOVERY_SUMMARY_KEYS if k in r})
+    return out
 
 def validate(d):
     _req(isinstance(d, dict), "ルートがオブジェクトではない")
@@ -249,6 +283,20 @@ def validate(d):
         for sk in ("at", "why", "cleared"):
             if sk in rec:
                 _req(isinstance(rec[sk], str), f"recovery.{sk} 不正")
+        _validate_recovery_confirmed(rec.get("lost_confirmed"), "recovery.lost_confirmed")
+        if "resolved" in rec:
+            _req(isinstance(rec["resolved"], list), "recovery.resolved 不正")
+            for r_ in rec["resolved"]:
+                _req(isinstance(r_, dict), "recovery.resolved の要素不正")
+                for lk in ("quarantined", "reconciled", "lost_execs", "lost_tasks"):
+                    if lk in r_:
+                        _req(isinstance(r_[lk], list) and all(isinstance(x, str) and ID_RE.match(x) for x in r_[lk]), f"recovery.resolved.{lk} 不正")
+                for sk in ("at", "why", "cleared"):
+                    if sk in r_:
+                        _req(isinstance(r_[sk], str), f"recovery.resolved.{sk} 不正")
+                if "restored_revision" in r_:
+                    _req(_isint(r_["restored_revision"]) and r_["restored_revision"] >= 0, "recovery.resolved.restored_revision 不正")
+                _validate_recovery_confirmed(r_.get("lost_confirmed"), "recovery.resolved.lost_confirmed")
     seen = set()
     active_keys = set()
     for t in d["tasks"]:
@@ -1596,6 +1644,7 @@ def restore_from_backup():
                 t["history"].append({"at": ts, "rev": obj["revision"], "from": t["status"], "to": t["status"],
                                      "by": "restore", "why": "restore_revoke_approvals", "na_revoked": revoke_ids})
         # 解除前に再度復元しても、未解決の復旧情報（隔離・消失実行・消失作業）を新しい辞書で置き換えず引き継ぐ（G-2）
+        prev_rec = obj.get("recovery")
         prior = [r for r in ([obj.get("recovery")] + ([sdoc.get("recovery")] if sst == "ok" else [])
                              + [d_.get("recovery") for d_ in docs if d_.get("ledger_id") == obj.get("ledger_id")])
                  if isinstance(r, dict) and r.get("pending")]
@@ -1611,6 +1660,10 @@ def restore_from_backup():
         obj["recovery"] = {"pending": True, "at": ts, "restored_revision": obj["revision"] - 1,
                            "quarantined": list(dict.fromkeys(quarantined)), "reconciled": [],
                            "lost_execs": lost_execs, "lost_tasks": lost_tasks}
+        resolved_before = recovery_resolved_history(
+            *([prev_rec] + ([sdoc.get("recovery")] if sst == "ok" else []) + [d_.get("recovery") for d_ in docs if d_.get("ledger_id") == obj.get("ledger_id")]))
+        if resolved_before:  # 解決済みの復旧履歴は新しい復旧操作で消さない。未解決(pending)とは別の欄に持つ
+            obj["recovery"]["resolved"] = resolved_before
         validate(obj)
         write_ledger(obj, bak_same=True)  # 確定記録にも反映。.bak も復元後の台帳にし、直後の再破損で未解決情報を失わない
         return saved, obj, raw_copy, list(dict.fromkeys(quarantined))
@@ -1798,6 +1851,19 @@ def export_path(path):
         return f"external/{name}" if name not in (".", "..") else "external/file"
     return str(path)
 
+# 利用者名の部分: 英数字に限らない（Unicode可）・大文字小文字を区別しない・末尾の区切り文字が無くても対象（GP-02）。
+# 「/」「／」・空白・引用符・山括弧・縦線・バックスラッシュで終わる。<user> の形（既に匿名化済み）には一致しない（冪等）。
+HOME_PATH_RE = re.compile(r"(?i:[/\uff0f]home)[/\uff0f]([^/\uff0f\s\"'`<>|\\]+)")
+_TRAILING_PUNCT_RE = re.compile(r"[,;:.!?)\]}]+$")
+
+def _home_sub(m):
+    name = m.group(1)
+    tail = _TRAILING_PUNCT_RE.search(name)
+    keep = tail.group(0) if tail else ""
+    if keep == name:  # 句読点だけ（/home/.. 等）は利用者名ではない
+        return m.group(0)
+    return "/home/<user>" + keep
+
 def redact_note(text, *, normalized=False):
     """持ち出し用の note から環境依存の絶対パス（private/・ROOT・/home/...）を除去する。"""
     s = norm(text) if normalized else str(text or "")
@@ -1807,8 +1873,7 @@ def redact_note(text, *, normalized=False):
         if base:
             s = s.replace(base + os.sep, label)
             s = s.replace(base, "<private>" if base == (norm(str(private_dir().resolve())) if normalized else str(private_dir().resolve())) else "<repo>")
-    s = re.sub(r"/home/[A-Za-z0-9._-]+/", "/home/<user>/", s)
-    return s
+    return HOME_PATH_RE.sub(_home_sub, s)
 
 def _is_stored_text_evidence(p):
     ed = evidence_dir()

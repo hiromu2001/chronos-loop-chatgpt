@@ -17,8 +17,9 @@
 
 - 作業を始める前に `scripts/ledger.py add` で登録する（同じ作業は新規作成されず既存idが返る）
 - `start` が出す `token=...` を保持し、`done` / `fail` / `wait` に `--token` で渡す
+- `verify` が `verified:false`（`status` が `NO_TARGETS`/`LEGACY`/`FAIL`）のときは、検証に成功したと報告しない（検証対象0件は「不一致なし」であって成功ではない）
 - 完了は証拠と一緒に `done` で記録する。証拠は実在する1バイト以上のファイル（`--evidence-file`）か、意味のある10文字以上のテキスト（`--evidence-text`）。証拠なし・偽値は拒否される。証拠なしに完了と言わない
-- **`unknown` の作業は再実行しない。** 先に結果物を探し、`reconcile --outcome done|not_done|unknown` で照合する
+- **`unknown` の作業は再実行しない。** 先に結果物を探し、`reconcile --outcome done|not_done|unknown` で照合する。`not_done` は理由 `--why` が必須で、外部実行を伴う作業は確認者 `--confirmed-by` と未成立の根拠 `--evidence-file|--evidence-text` も必須（不足なら unknown のまま。終了確認 `--confirm-exec-ended` だけでは未成立の証明にならない）
 - 終了コード3は「他の実行が持っている／古い実行」。待つか、依存しない別の作業へ進む。強行しない
 - 終了コード2（未初期化・破損）では台帳に何も書かない。`restore --from-backup` を案内する（正常な台帳には使わない）。復元後は実行権が戻らない（running/waiting は unknown へ隔離）ので、`reconcile` で照合して `recovery-ack` するまで `start` できない。確定記録 `private/settled.json` は削除・編集しない（確定結果・失敗回数・元証拠の保護に使われる）。`recovery-ack` が消失作業・終了未確認の実行を求めたら、結果物の有無・外部処理の終了を本人に確認し、確認できたIDごとに `--confirm-lost-task` / `--confirm-lost-exec` を付ける（推測で付けない）
 - 終了コード5（永続化を確認できない／I/O失敗）は成功扱いにしない。状態を `list`/`verify` で確認してから続ける

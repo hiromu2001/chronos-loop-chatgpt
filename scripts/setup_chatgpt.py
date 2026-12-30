@@ -176,8 +176,17 @@ def doctor():
         unk = sum(t["status"] == "unknown" for t in ledger["tasks"])
         exp = sum(t["status"] == "running" and c.parse_ts(t["lease"]["expires"]) <= n for t in ledger["tasks"])
         add("unknown/期限切れ", "WARN" if unk + exp else "OK", f"unknown={unk} 期限切れrunning={exp}" + ("（reconcile）" if unk + exp else ""))
-        bad = [f"{t['id']}:{lab}" for t in ledger["tasks"] for lab, _ in c.verify_task_evidence(t) if lab in c.BAD_LABELS]
-        add("証拠", "WARN" if bad else "OK", ("MISSING/CHANGED: " + ",".join(bad[:10])) if bad else "実在・sha256一致（legacyは未検証）")
+        results = [(t["id"], lab) for t in ledger["tasks"] for lab, _ in c.verify_task_evidence(t)]
+        bad = [f"{i}:{lab}" for i, lab in results if lab in c.BAD_LABELS]
+        n_ok = len({i for i, lab in results if lab == "OK"} - {i for i, lab in results if lab != "OK"})
+        if bad:
+            add("証拠", "WARN", "MISSING/CHANGED: " + ",".join(bad[:10]))
+        elif not results:  # 検証対象が0件。『実在・一致』とは言えない（GP-04）
+            add("証拠", "UNKNOWN", "検証対象の証拠なし（未検証。証拠の実在・sha256一致は確認していません）")
+        elif any(lab == "LEGACY" for _, lab in results):
+            add("証拠", "WARN", f"全証拠が実在・sha256一致した作業 {n_ok} 件。ただし旧版の未検証証拠（LEGACY）が残っています")
+        else:
+            add("証拠", "OK", f"全証拠が実在・sha256一致した作業 {n_ok} 件")
         legacy = sum(bool(t.get("legacy_unverified")) for t in ledger["tasks"])
         rec = ledger.get("recovery") or {}
         add("旧版移行・復旧", "WARN" if (legacy or rec.get("pending")) else "OK",

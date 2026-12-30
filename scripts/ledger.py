@@ -232,11 +232,32 @@ def cmd_init(a):
     return {"message": "台帳を作成しました" if res == "created" else "既存の台帳を保持しました（何も変更していません）",
             "revision": d.get("revision") if isinstance(d, dict) else None}
 
+PORTABLE_LABEL_RE = re.compile(r"^(.*) \[portable:[0-9a-f]+\]$", re.S)
+
+def _portable_candidates(data, title, domain, key):
+    """匿名化で業務キーが変わる入力（個人パスを含む等）について、移行済み（匿名化ラベルを持つ）作業のうち
+    匿名化後の表示が一致するものを返す。移行先では元の入力と別の業務キーになるため、再入力を自動で新規確定させない（GP-03）。
+    匿名化で変わらない入力は通常の同一性（業務キー）で判定するので空を返す。"""
+    red_title = c.redact_note(title, normalized=True)
+    red_domain = c.redact_note(domain, normalized=True)
+    if c.make_key(red_title, red_domain) == key:
+        return []
+    out = []
+    for t in data["tasks"]:
+        m = PORTABLE_LABEL_RE.match(t["title"])
+        if m and c.norm(m.group(1)) == c.norm(red_title) and c.norm(t.get("domain")) == c.norm(red_domain):
+            out.append(t)
+    return out
+
 def cmd_add(a):
     with c.ledger_tx(a.expect_rev) as tx:
         key = c.make_key(a.title, a.domain)
         if not c.norm(a.title):
             raise ChronosError(1, "タイトルが空です")
+        confirm_distinct = bool(getattr(a, "confirm_distinct", False))
+        why_distinct = (getattr(a, "why", None) or "").strip()
+        if confirm_distinct and len("".join(why_distinct.split())) < 5:
+            raise ChronosError(1, "--confirm-distinct には別の作業だと確認した内容を示す --why（5文字以上）が必要です")
         same = [t for t in tx.data["tasks"] if c.task_key(t) == key]
         for t in same:
             if t["status"] in c.ACTIVE:
@@ -252,13 +273,31 @@ def cmd_add(a):
                 if t["status"] in ("done", "cancelled"):
                     tx.skip()
                     raise ChronosError(1, f"同じ作業が {t['status']} 済みです id={t['id']}（やり直しは --again）")
-        carried = max([t["attempts"] for t in same] or [0])  # 取消し等を経由した試行上限迂回を防ぐ
+        portable = _portable_candidates(tx.data, a.title, a.domain, key)
+        distinct_from = []
+        if portable and confirm_distinct:
+            distinct_from = [x["id"] for x in portable]  # 本人が別の作業と明示確認した。確認した対象IDを履歴に固定する
+        elif portable:
+            listing = ", ".join(f"{x['id']}({x['status']})" for x in portable)
+            hint = (f"移行済みの作業 {listing} の可能性があります。同じ作業ならそのIDを使ってください"
+                    "（unknown は reconcile、ready は start）。別の作業なら --confirm-distinct --why <確認内容> を付けてください")
+            if any(x["status"] in c.ACTIVE or x["status"] == "failed" for x in portable):
+                tx.skip()
+                raise ChronosError(1, "匿名化された移行済みの未解決作業と同一の可能性があるため、新規作業を自動で作りません。" + hint)
+            if not a.again:
+                tx.skip()
+                raise ChronosError(1, "匿名化された移行済みの作業が完了/取消し済みです。" + hint + "（同じ作業のやり直しは --again）")
+        carried = max([t["attempts"] for t in same] + [x["attempts"] for x in portable if not distinct_from] or [0])  # 取消し等を経由した試行上限迂回を防ぐ
         t = {"id": c.new_id(), "key": key, "title": a.title.strip(), "domain": a.domain, "role": a.role,
              "owner": a.owner, "status": "ready", "generation": 0, "lease": None, "attempts": carried,
              "evidence": [], "note": "", "history": []}
         while any(x["id"] == t["id"] for x in tx.data["tasks"]):
             t["id"] = c.new_id()
-        c.hist(tx, t, None, "ready", holder(), "add" + (f"(attempts引継ぎ={carried})" if carried else ""))
+        if distinct_from:
+            c.hist(tx, t, None, "ready", holder(), f"add(distinct_from={','.join(distinct_from)}): {why_distinct}",
+                   distinct_from=distinct_from)
+        else:
+            c.hist(tx, t, None, "ready", holder(), "add" + (f"(attempts引継ぎ={carried})" if carried else ""))
         tx.data["tasks"].append(t)
         return {"message": f"追加 id={t['id']} {t['title']}", "task": t, "revision": tx.result_revision}
 
@@ -276,6 +315,8 @@ def write_handoff(t, role, assignee, hid):
 - 状態: waiting（結果待ち）
 - 引き渡しID: {hid}
 - 世代: {t['generation']}
+
+- モデル利用枠・応答可否: 未計測（担当として引き渡せることは、相手が今応答できることを意味しません）
 
 ## 依頼
 上の作業を担当してください。このメモは本人が手で渡します（自動送信はしていません）。
@@ -349,6 +390,12 @@ def cmd_start(a):
             raise ChronosError(1, f"工程 {role} は blocked です: {res['reason']}")
         return _start(a, role, saved_role, res)
 
+def _assignee_extra(res):
+    """担当の選択可能性とモデル利用枠の実測状態は別項目（AST-05）。選択できても応答可否は未計測のまま。"""
+    if not res:
+        return None
+    return {"selectable": bool(res.get("selectable")), "model_quota": res.get("model_quota")}
+
 def _start(a, role, saved_role, res):
     with c.ledger_tx(a.expect_rev) as tx:
         expires = _lease_expiry(a.lease_min)
@@ -399,7 +446,8 @@ def _start(a, role, saved_role, res):
             _apply_grant_settlement(t["history"][-1])
             t["handoff"] = {"id": hid, "generation": t["generation"], "token_sha256": None, "path": relp}
             t["note"] = f"外部担当 {res['assignee']} へ引き渡し待ち。メモ: {relp}"
-            return {"message": f"waiting id={t['id']} 引き渡しメモ: {p}（外部送信はしていません）", "task": t, "revision": tx.result_revision}
+            return {"message": f"waiting id={t['id']} 引き渡しメモ: {p}（外部送信はしていません。モデル利用枠は未計測で、引き渡せることは相手の応答可否を意味しません）",
+                    "task": t, "revision": tx.result_revision, "extra": _assignee_extra(res)}
         token = str(uuid.uuid4())
         t["lease"] = {"token": token, "holder": holder(), "expires": expires}
         move(tx, t, "running", "start" + (f" new_approach: {na}" if na else ""))
@@ -408,7 +456,7 @@ def _start(a, role, saved_role, res):
         if res:
             extra = f" owner={res['assignee']}" + (" 自己レビュー" if res["self_review"] else "") + (" 代替" if res.get("substitute") else "")
         return {"message": f"running id={t['id']} {t['title']}{extra}\ntoken={token} generation={t['generation']}",
-                "task": t, "issued": True, "revision": tx.rev}
+                "task": t, "issued": True, "revision": tx.rev, "extra": _assignee_extra(res)}
 
 def cmd_renew(a):
     _lease_expiry(a.lease_min)
@@ -508,14 +556,38 @@ def cmd_reconcile(a):
                 t["history"][-1]["exec_ended_confirmed"] = True
             _record_recovery_reconcile(tx, t["id"])
         elif a.outcome == "not_done":
-            if confirmed:
-                _close_confirmed_execs(tx, t)
-            t["generation"] += 1
-            move(tx, t, "ready", "reconcile:not_done " + (a.why or ""))
-            t["history"][-1].update(kind="reconcile", outcome="not_done")
+            # 『未実行』と判断した根拠が無ければ unknown のまま（何も書かない）。終了確認（--confirm-exec-ended）と
+            # 操作未成立の確認（根拠＋確認者）は別物として扱う（GP-05）
+            why = (a.why or "").strip()
+            if len("".join(why.split())) < 5:
+                raise ChronosError(1, "reconcile --outcome not_done には未実行と判断した理由 --why（5文字以上）が必要です（unknown のまま変更していません）")
+            exec_ids = task_exec_ids(t)
+            who = (getattr(a, "confirmed_by", None) or "").strip()
+            if exec_ids:
+                if len(who) < 2:
+                    raise ChronosError(1, "外部実行を伴う作業の not_done には、操作が成立していないと確認した確認者 --confirmed-by が必要です"
+                                          "（unknown のまま変更していません）")
+                if not (a.evidence_file or a.evidence_text or getattr(a, "evidence", None)):
+                    raise ChronosError(1, "外部実行を伴う作業の not_done には、操作が成立していない根拠（--evidence-file / --evidence-text）が必要です。"
+                                          "外部処理が終了したことの確認（--confirm-exec-ended）だけでは未成立の証明になりません（unknown のまま変更していません）")
+            gen_before = t["generation"]
+            with collect_evidence(a, tx, t, required=bool(exec_ids)) as recs:
+                t["evidence"].extend(recs)
+                if confirmed:
+                    _close_confirmed_execs(tx, t)
+                t["generation"] += 1
+                move(tx, t, "ready", "reconcile:not_done " + why)
+                basis = {"kind": "reconcile", "outcome": "not_done", "basis_task": t["id"], "basis_generation": gen_before,
+                         "basis_exec_ids": list(exec_ids), "basis_evidence": [r["eid"] for r in recs if r.get("eid")],
+                         "confirmed_at": c.iso(c.now())}
+                if who:
+                    basis["confirmed_by"] = who
+                if exec_ids:
+                    basis["not_performed_confirmed"] = True
+                t["history"][-1].update(basis)
             if confirmed:
                 t["history"][-1]["exec_ended_confirmed"] = True
-            t["note"] = a.why or ""
+            t["note"] = why
             _record_recovery_reconcile(tx, t["id"])
         else:
             if confirmed:
@@ -547,6 +619,14 @@ def cmd_cancel(a):
             t["history"][-1]["exec_ended_confirmed"] = True
         return {"message": f"cancelled id={t['id']}", "task": t, "revision": tx.result_revision}
 
+def _creation_order(data):
+    """作業IDごとの作成順（最初の履歴の revision、同点は台帳内の追加順）。作成が新しいほど大きい。"""
+    out = {}
+    for i, t in enumerate(data["tasks"]):
+        first = t["history"][0].get("rev", 0) if t.get("history") else 0
+        out[t["id"]] = (first if isinstance(first, int) else 0, i)
+    return out
+
 def cmd_retry(a):
     with c.ledger_tx(a.expect_rev) as tx:
         t = find(tx, a.id)
@@ -556,8 +636,11 @@ def cmd_retry(a):
         if _commit_dead_open_exec(tx.data, t):
             tx.skip()
             raise ChronosError(1, "未終了の外部実行があるため retry できません。作業を unknown にしました（reconcile してください）")
-        for o in tx.data["tasks"]:  # 同名の新しい作業・完了済みがあるのに古い作業を再開させない
-            if o is not t and c.task_key(o) == c.task_key(t) and o["status"] in c.ACTIVE + ("done",):
+        order = _creation_order(tx.data)
+        for o in tx.data["tasks"]:  # 同名の稼働中の作業、または『より新しい』完了済みがあるのに古い作業を再開させない
+            # 過去の done は『add --again』より前の作業なので、新しい作業の再試行を妨げない（GP-07）
+            if o is not t and c.task_key(o) == c.task_key(t) and (
+                    o["status"] in c.ACTIVE or (o["status"] == "done" and order[o["id"]] > order[t["id"]])):
                 raise ChronosError(1, f"同名の作業 id={o['id']} が {o['status']} のため、この作業は retry できません")
         why = "retry"
         na = (a.new_approach or "").strip()
@@ -663,23 +746,39 @@ def cmd_show(a):
         return {"message": json.dumps(public_task(t), ensure_ascii=False, indent=2), "task": t, "revision": d["revision"]}
 
 def cmd_verify(a):
+    """証拠の再照合。『不一致が無い』と『検証が成功した』を区別する（GP-04）。
+    検証対象（証拠を持つ作業・証拠が無い done）が0件なら verified=false / status=NO_TARGETS。件数は別々に返す:
+    target_count=検証対象の作業数、verified_count=全証拠が実在・一致した作業数、unverified_count=それ以外の作業数、
+    unknown_count=結果不明(unknown)の作業数。"""
     bad, unv, lines = 0, 0, []
+    targets = verified_tasks = unknown_tasks = 0
     with c.ledger_read(a.expect_rev) as d:
         ts = [find(d, a.id)] if a.id else d["tasks"]
         for t in ts:
             res = c.verify_task_evidence(t)
             if a.id and not res:
                 res = [("NOEVIDENCE", "指定された作業に証拠が無い")]
+            unknown_tasks += t["status"] == "unknown"
+            if res:
+                targets += 1
+                verified_tasks += all(label == "OK" for label, _ in res)
             for label, detail in res:
                 lines.append(f"{t['id']} {label} {detail}")
                 bad += label in c.BAD_LABELS
                 unv += label == "LEGACY"
         rev = d["revision"]
+        total = len(ts)
     if unv:
         lines.append(f"注: 未検証の旧証拠 {unv} 件（通常の検証成功ではありません）")
-    status = "FAIL" if bad else ("LEGACY" if unv else "OK")
-    return {"message": "\n".join(lines) or "(検証対象の証拠なし)", "code": 1 if (bad or unv) else 0, "revision": rev,
-            "extra": {"verified": bad == 0 and unv == 0, "status": status, "bad_count": bad, "legacy_count": unv}}
+    if unknown_tasks:
+        lines.append(f"注: 結果不明(unknown)の作業 {unknown_tasks} 件（verify の成功では解消しません。reconcile で照合してください）")
+    if targets == 0:
+        lines.insert(0, "(検証対象の証拠なし: 未検証です。証拠の実在・一致は確認していません)")
+    status = "FAIL" if bad else ("LEGACY" if unv else ("OK" if targets else "NO_TARGETS"))
+    return {"message": "\n".join(lines), "code": 1 if (bad or unv) else 0, "revision": rev,
+            "extra": {"verified": bad == 0 and unv == 0 and targets > 0, "status": status, "bad_count": bad, "legacy_count": unv,
+                      "target_count": targets, "verified_count": verified_tasks,
+                      "unverified_count": total - verified_tasks, "unknown_count": unknown_tasks}}
 
 def cmd_migrate(a):
     res, bk, rev = c.migrate_v1(with_revision=True)
@@ -706,7 +805,8 @@ EXPORT_HIST_KEYS = ("at", "rev", "from", "to", "by", "why", "kind", "exec_id", "
                     "bound_epoch", "current_epoch", "current_generation", "cli", "role", "exe_sha256", "argv",
                     "prompt_sha256", "prompt_bytes", "simulation", "outcome", "stale", "rc", "out_sha256", "out_bytes",
                     "reason", "timeout", "new_approach", "na_id", "na_key", "na_attempts", "na_for_gen",
-                    "na_consumed", "na_revoked", "exec_ended_confirmed")
+                    "na_consumed", "na_revoked", "exec_ended_confirmed", "distinct_from", "basis_task", "basis_generation",
+                    "basis_exec_ids", "basis_evidence", "confirmed_at", "confirmed_by", "not_performed_confirmed")
 EXPORT_EVIDENCE_KEYS = ("kind", "sha256", "size", "recorded", "imported", "verified", "op", "eid")
 EXPORT_HANDOFF_KEYS = ("id", "generation", "path")
 EXPORT_RECOVERY_KEYS = ("pending", "at", "restored_revision", "quarantined", "reconciled", "cleared", "why",
@@ -730,6 +830,27 @@ def _pick(d, keys):
             m = _min_value(d[k])
             if m is not _DROP:
                 out[k] = m
+    return out
+
+def _export_confirmed(lc):
+    """個別確認したID（実行ID・作業ID）だけを持ち出す。入れ子の辞書は一般の最小化で落ちるため専用に扱う（GP-06）。"""
+    if not isinstance(lc, dict):
+        return None
+    return {k: sorted(x for x in lc.get(k, []) if isinstance(x, str)) for k in ("execs", "tasks")}
+
+def _export_recovery(rec):
+    out = _pick(rec, EXPORT_RECOVERY_KEYS)
+    if "lost_confirmed" in rec and _export_confirmed(rec["lost_confirmed"]) is not None:
+        out["lost_confirmed"] = _export_confirmed(rec["lost_confirmed"])
+    resolved = []
+    for row in rec.get("resolved", []) or []:
+        if isinstance(row, dict):
+            r = _pick(row, EXPORT_RECOVERY_KEYS)
+            if _export_confirmed(row.get("lost_confirmed")) is not None:
+                r["lost_confirmed"] = _export_confirmed(row["lost_confirmed"])
+            resolved.append(r)
+    if resolved:
+        out["resolved"] = resolved
     return out
 
 def _portable_task_labels(tasks):
@@ -772,7 +893,7 @@ def export_ledger(d):
     環境依存情報を持ち出さない（自由入力の new_approach 等も why と同じ最小化を受ける）。"""
     led = {k: d[k] for k in ("schema", "ledger_id", "revision", "epoch", "updated") if k in d}
     if isinstance(d.get("recovery"), dict):
-        led["recovery"] = _pick(d["recovery"], EXPORT_RECOVERY_KEYS)
+        led["recovery"] = _export_recovery(d["recovery"])
     led["tasks"] = []
     labels = _portable_task_labels(d["tasks"])
     for src in d["tasks"]:
@@ -1134,6 +1255,16 @@ def cmd_import(a):
             new["recovery"] = {"pending": True, "at": c.iso(c.now()), "restored_revision": new["revision"] - 1,
                                "quarantined": q_kept, "reconciled": reconciled,
                                "lost_execs": list(dict.fromkeys(_union("lost_execs") + unproven_execs)), "lost_tasks": lost_tasks}
+            history_before = c.recovery_resolved_history(base_rec, imported_rec, settled_rec)
+            if history_before:  # 解決済みの復旧履歴（解除時刻・理由・個別確認したID）を新しい復旧で消さない（GP-06）
+                new["recovery"]["resolved"] = history_before
+        else:
+            own = c.recovery_resolved_history(imported_rec)
+            extra = [r for r in c.recovery_resolved_history(base_rec, settled_rec) if r not in own]
+            if extra:  # 現行台帳側にだけ残る解除記録を、置換 import で失わない
+                carried_rec = dict(imported_rec) if imported_rec else {"pending": False}
+                carried_rec["resolved"] = list(carried_rec.get("resolved", [])) + extra
+                new["recovery"] = carried_rec
         # import確定時は import後台帳を .bak にも書く（直後の破損→restore で import前へ巻き戻さない）
         c.write_ledger(new, bak_same=True)
     return {"revision": new["revision"], "message": f"import しました（{len(new['tasks'])}件, rev={new['revision']}, epoch={new['epoch']}）。証拠の実体は戻りません: verify で MISSING を確認してください"
@@ -1160,6 +1291,8 @@ def build_parser():
     s = mk("add", cmd_add, "作業を追加（同じ作業は新規作成しない）")
     s.add_argument("title"); s.add_argument("--owner", default="chatgpt"); s.add_argument("--domain")
     s.add_argument("--role", choices=c.ROLES); s.add_argument("--again", action="store_true", help="done/cancelled済みの同名作業を再追加")
+    s.add_argument("--confirm-distinct", action="store_true", help="匿名化された移行済みの作業とは別の作業だと本人が確認した（--why必須）")
+    s.add_argument("--why", help="--confirm-distinct の確認内容")
     s = mk("start", cmd_start, "作業を開始（tokenを発行）")
     s.add_argument("id"); s.add_argument("--role", choices=c.ROLES); s.add_argument("--lease-min", type=int, default=30)
     s.add_argument("--new-approach", help="3回失敗後の再開に必要な新しい方法")
@@ -1177,6 +1310,7 @@ def build_parser():
     s = mk("reconcile", cmd_reconcile, "unknown を三値で照合", ev)
     s.add_argument("id"); s.add_argument("--outcome", required=True, choices=["done", "not_done", "unknown"]); s.add_argument("--why")
     s.add_argument("--confirm-exec-ended", action="store_true", help="ロック欠落の未終了実行が終了済みであることを本人が確認（--why必須）")
+    s.add_argument("--confirmed-by", help="not_done: 外部操作が成立していないと確認した人（外部実行を伴う作業では必須。根拠は --evidence-file/--evidence-text）")
     s = mk("cancel", cmd_cancel, "取り消し"); s.add_argument("id"); s.add_argument("--why")
     s.add_argument("--confirm-exec-ended", action="store_true", help="ロック欠落の未終了実行が終了済みであることを本人が確認（--why必須）")
     s = mk("retry", cmd_retry, "failed/waiting を ready に戻す"); s.add_argument("id"); s.add_argument("--new-approach")

@@ -114,16 +114,16 @@ class WorkflowRegressionTests(Base):
         self.assertNotEqual(core.task_key(rows[a]), core.task_key(rows[b]))
 
     def test_redacted_groups_roundtrip_without_identity_loss(self):
-        one = self.add("Check /home/alice/report.csv")
-        two = self.add("Check /home/bob/report.csv")
+        one = self.add("Check /home/user/report.csv")
+        two = self.add("Check /home/example/report.csv")
         public = self.add("Check /home/<user>/report.csv")
         self.ok("cancel", one, "--why", "use new comparison")
-        again = self.add("Check /home/alice/report.csv", "--again")
+        again = self.add("Check /home/user/report.csv", "--again")
         exported = self.tmp / "export.json"
         self.ok("export", "--out", exported)
         raw = exported.read_text(encoding="utf-8")
-        self.assertNotIn("/home/alice/", raw)
-        self.assertNotIn("/home/bob/", raw)
+        self.assertNotIn("/home/user/", raw)
+        self.assertNotIn("/home/example/", raw)
         rows = {t["id"]: t for t in json.loads(raw)["ledger"]["tasks"]}
         self.assertEqual(core.task_key(rows[one]), core.task_key(rows[again]))
         self.assertEqual(len({core.task_key(rows[x]) for x in (again, two, public)}), 3)
@@ -139,13 +139,13 @@ class WorkflowRegressionTests(Base):
 
 
     def test_later_collision_does_not_rename_singleton_export(self):
-        a = self.add("Check /home/alice/report.csv")
+        a = self.add("Check /home/user/report.csv")
         out1 = self.tmp / "first-export.json"
         self.ok("export", "--out", out1)
         fresh = self.tmp / "fresh"
         self.ok("import", out1, private=fresh)
         old = self.ok("show", a, private=fresh)["task"]
-        b = self.add("Check /home/bob/report.csv")
+        b = self.add("Check /home/example/report.csv")
         path = self.tmp / "second-export.json"
         self.ok("export", "--out", path)
         self.ok("import", path, "--replace", private=fresh)
@@ -162,17 +162,17 @@ class WorkflowRegressionTests(Base):
             with patch.object(core, "new_id", return_value=tid), redirect_stdout(StringIO()) as buf:
                 self.assertEqual(ledger.main(["add", title, "--json", *flags]), 0)
             return json.loads(buf.getvalue())["task"]["id"]
-        old = add_fixed("Check /home/alice/report.csv", "ffffffff")
+        old = add_fixed("Check /home/user/report.csv", "ffffffff")
         first = self.tmp / "first.json"
         fresh = self.tmp / "fresh"
         self.ok("export", "--out", first)
         self.ok("import", first, private=fresh)
         label = self.ok("show", old, private=fresh)["task"]["title"]
         self.ok("cancel", old, "--why", "revised work")
-        new = add_fixed("CHECK /HOME/ALICE/REPORT.CSV", "00000001", "--again")
+        new = add_fixed("CHECK /HOME/USER/REPORT.CSV", "00000001", "--again")
         second = self.tmp / "second.json"
         self.ok("export", "--out", second)
-        self.assertNotIn("/home/alice/", second.read_text().casefold())
+        self.assertNotIn("/home/user/", second.read_text().casefold())
         self.ok("import", second, "--replace", private=fresh)
         rows = {t["id"]: t for t in self.ok("list", private=fresh)["tasks"]}
         self.assertEqual(rows[old]["title"], label)
@@ -182,7 +182,7 @@ class WorkflowRegressionTests(Base):
     def test_preexisting_unadorned_portable_label_remains_compatible(self):
         # An older exporter could emit the already anonymized label unadorned.
         # Recreate that ordinary data shape and preserve it on future exports.
-        a = self.add("Check /home/alice/report.csv")
+        a = self.add("Check /home/user/report.csv")
         first = self.tmp / "old.json"
         raw_key = core.task_key(self.task(a))
         with patch.object(ledger, "_portable_task_labels", return_value={
@@ -192,7 +192,7 @@ class WorkflowRegressionTests(Base):
         fresh = self.tmp / "fresh"
         self.ok("import", first, private=fresh)
         old = self.ok("show", a, private=fresh)["task"]
-        b = self.ok("add", "Check /home/bob/report.csv", private=fresh)["task"]["id"]
+        b = self.ok("add", "Check /home/example/report.csv", private=fresh)["task"]["id"]
         second = self.tmp / "second.json"
         self.ok("export", "--out", second, private=fresh)
         exported = {t["id"]: t for t in json.loads(second.read_text())["ledger"]["tasks"]}

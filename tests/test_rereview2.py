@@ -558,7 +558,7 @@ class R3P005ReleaseCandidate(Base):
         r = self.check(root, "--release")
         self.assertEqual(r.returncode, 0, r.stdout)
         n = len(check_public.REQUIRED_FILES)
-        self.assertEqual(n, 27)                                    # 公開予定の全ファイル（試験ファイル含む。第5回で test_rereview5.py、事前監査6で test_rereview6.py、第6回追随で test_rereview7.py、事前監査6残件で test_rereview8.py を追加）
+        self.assertEqual(n, 29)                                    # 公開予定の全ファイル（試験ファイル含む。第5回で test_rereview5.py、事前監査6で test_rereview6.py、第6回追随で test_rereview7.py、事前監査6残件で test_rereview8.py を追加。Astra最大レビュー対応で test_workflow_regressions.py と test_astra_review_regressions.py を必須一覧へ追加）
         self.assertIn(f"検査対象ファイル {n} 件", r.stdout)
         self.assertIn(f"必須ファイル {n} 件を確認", r.stdout)
         r = self.check(root, "--release", "--worktree")
@@ -1004,7 +1004,7 @@ class R4P004MultiApprovalsAndRestore(ExecBase):
         self.assertEqual(self.task(tid)["attempts"], 3)  # 失敗回数が巻き戻らない
         for t in self.data()["tasks"]:
             if t["status"] == "unknown":
-                self.assertEqual(self.led("reconcile", t["id"], "--outcome", "not_done").returncode, 0)
+                self.assertEqual(self.led("reconcile", t["id"], "--outcome", "not_done", "--why", "結果物が無いことを確認した").returncode, 0)
         self.assertEqual(self.led("recovery-ack", "--why", "結果物を確認して照合済み").returncode, 0)
         r = self.led("start", tid)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # 復旧をまたいで未消費承認Aが復活しない
@@ -1134,8 +1134,14 @@ class PreG02ConfirmEnded(Base):
 
     def test_pre_g02_reconcile_not_done_confirmed_then_start(self):
         tid = self.make_unknown_open()
+        # GP-05: 外部実行を伴う not_done は、終了確認に加えて操作未成立の根拠と確認者が必要
         r = self.led("reconcile", tid, "--outcome", "not_done", "--confirm-exec-ended",
                      "--why", "confirmed process ended")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.task(tid)["status"], "unknown")
+        r = self.led("reconcile", tid, "--outcome", "not_done", "--confirm-exec-ended",
+                     "--why", "confirmed process ended", "--confirmed-by", "reviewer-1",
+                     "--evidence-text", "provider console shows no request")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.priv / "exec" / "end-deadbeef12345678.json").exists())
         self.assertEqual(self.led("start", tid).returncode, 0)  # 永久拒否にならない

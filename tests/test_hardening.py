@@ -285,12 +285,12 @@ class P002LedgerSemantics(Base):
         self.assertEqual(self.ledger_file.read_bytes(), before)
         self.assertEqual(self.led("start", b).returncode, 1)  # 未確定操作の照合まで再開禁止（readyの作業も）
         self.assertEqual(self.led("recovery-ack", "--why", "全て確認した").returncode, 1)  # unknown が残る間は不可
-        self.assertEqual(self.led("reconcile", a, "--outcome", "not_done").returncode, 0)
+        self.assertEqual(self.led("reconcile", a, "--outcome", "not_done", "--why", "結果物が無いことを確認した").returncode, 0)
         # 安全側更新(P0-02): ledger.json が読めない破損時は ready の b も開始有無確定不能のため unknown へ隔離される。
         # さらに確定記録（G-1）により、.bak に無かった作業（trigger）も unknown として戻る。全て個別に照合しないと解除できない
         for tid_ in [t["id"] for t in self.data()["tasks"] if t["status"] == "unknown"]:
             self.assertEqual(self.led("recovery-ack", "--why", "まだ未照合が残っている").returncode, 1)
-            self.assertEqual(self.led("reconcile", tid_, "--outcome", "not_done").returncode, 0)
+            self.assertEqual(self.led("reconcile", tid_, "--outcome", "not_done", "--why", "結果物が無いことを確認した").returncode, 0)
         self.assertEqual(self.led("recovery-ack", "--why", "ls -l で結果物なしを確認").returncode, 0)
         self.assertEqual(self.led("start", b).returncode, 0)
 
@@ -1188,7 +1188,7 @@ class R2P004ExpiryAndWaiting(RolesBase):
         self.assertEqual(self.data()["revision"], rev + 1)
 
         # import の revision 競合時でも期限切れ回収は確定する
-        self.assertEqual(self.led_env("reconcile", tid, "--outcome", "not_done").returncode, 0)
+        self.assertEqual(self.led_env("reconcile", tid, "--outcome", "not_done", "--why", "結果物が無いことを確認した").returncode, 0)
         self.led_env("start", tid)
         out = self.tmp / "e.json"; self.led_env("export", "--out", str(out))
         rev2 = self.data()["revision"]

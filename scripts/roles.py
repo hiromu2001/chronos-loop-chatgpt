@@ -588,9 +588,27 @@ def cli_info(s, name):
         return {"tier": 0, "path": None, "roles": [], "unavailable": rec.get("unavailable")}
     return {"tier": 1, "path": found, "roles": [], "unavailable": rec.get("unavailable"), "version": rec.get("version")}
 
+# 「担当として選択できる(selectable)」と「モデルの利用枠・応答可否の実測状態(model_quota)」は別の事実（AST-05）。
+# 選択可能性は設定・署名・段・工程の許可から決まるだけで、特定モデルが今応答できることは意味しない。
+# 実測の観測記録（観測元・対象・観測日時・解除予測・有効期限・証拠参照）を持つ仕組みはこの版には無いため、
+# 状態は常に「未計測」か、設定に残る不可の報告（unavailable）だけで、『応答可能と確認済み』には昇格させない。
+QUOTA_UNMEASURED = "unmeasured"
+QUOTA_REPORTED_UNAVAILABLE = "reported_unavailable"
+
+def model_quota(s, assignee):
+    """モデル利用枠の実測状態。assignee ごとに {state, observation_kind, observed_at, reset_at, evidence_ref, note}。"""
+    base = {"state": QUOTA_UNMEASURED, "observation_kind": "none", "observed_at": None, "reset_at": None,
+            "evidence_ref": None, "note": "未計測: 担当として選択できることは、モデルの現在の応答可否を意味しません"}
+    if assignee.startswith("cli:"):
+        rec = s["cli"].get(assignee[4:], {}) if isinstance(s["cli"].get(assignee[4:], {}), dict) else {}
+        if rec.get("unavailable"):
+            base.update(state=QUOTA_REPORTED_UNAVAILABLE, observation_kind="reported",
+                        note=f"不可の報告あり（{rec['unavailable']}）。解除時刻・応答成功の実測ではありません")
+    return base
+
 def availability(s, assignee, role):
     if assignee == "chatgpt":
-        return True, "常に可"
+        return True, "選択可（モデルの応答可否は未計測）"
     if assignee.startswith("external:"):
         return True, "引き渡し（実行せず handoff メモ→waiting）"
     name = assignee[4:]
@@ -650,15 +668,24 @@ def resolve(role, s=None):
     if role == "review":
         imp = _resolve(s, "implement")
         avoid = None if imp["blocked"] else imp["assignee"]
-    return _resolve(s, role, avoid)
+    res = _resolve(s, role, avoid)
+    # 担当の選択可能性（blocked=false）とモデル利用枠の実測状態は別項目（AST-05）
+    res["selectable"] = bool(res["assignee"]) and not res["blocked"]
+    res["model_quota"] = model_quota(s, res["assignee"] or "")
+    return res
 
 def candidates(s, role):
-    out = [{"id": "chatgpt", "tier": "-", "available": True, "why": "常に可"}]
+    """各候補に selectable（担当として選べるか）と model_quota（モデル利用枠の実測状態）を別項目で持たせる。
+    available は旧来の呼び出し元向けの別名（selectable と同値。応答可否の意味ではない）。"""
+    out = [{"id": "chatgpt", "tier": "-", "available": True, "selectable": True, "why": "選択可（モデルの応答可否は未計測）",
+            "model_quota": model_quota(s, "chatgpt")}]
     names = list(dict.fromkeys(list(s["detect"]) + list(s["cli"])))
     for n in names:
         i = cli_info(s, n); ok, why = availability(s, f"cli:{n}", role)
-        out.append({"id": f"cli:{n}", "tier": i["tier"], "available": ok, "why": why})
-    out.append({"id": "external:*", "tier": "-", "available": False, "why": "autoでは選ばない（固定した場合のみ引き渡し）"})
+        out.append({"id": f"cli:{n}", "tier": i["tier"], "available": ok, "selectable": ok, "why": why,
+                    "model_quota": model_quota(s, f"cli:{n}")})
+    out.append({"id": "external:*", "tier": "-", "available": False, "selectable": False,
+                "why": "autoでは選ばない（固定した場合のみ引き渡し）", "model_quota": model_quota(s, "external:*")})
     return out
 
 
@@ -675,7 +702,8 @@ def cmd_show(a):
         sr = " 自己レビュー(self_review=true)" if x["self_review"] else ""
         print(f"{x['role']}: {x['assignee']} mode={x['mode']}{sr}{flag}\n  理由: {x['reason']}")
         for cd in x["candidates"]:
-            print(f"    - {cd['id']} 段={cd['tier']} {'可' if cd['available'] else '不可'}: {cd['why']}")
+            print(f"    - {cd['id']} 段={cd['tier']} {'選択可' if cd['selectable'] else '選択不可'}: {cd['why']}"
+                  f"（モデル利用枠: {cd['model_quota']['state']}）")
     return 1 if any(x["blocked"] for x in rows) else 0
 
 def cmd_set(a):
