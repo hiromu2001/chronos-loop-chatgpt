@@ -1798,13 +1798,15 @@ def export_path(path):
         return f"external/{name}" if name not in (".", "..") else "external/file"
     return str(path)
 
-def redact_note(text):
+def redact_note(text, *, normalized=False):
     """持ち出し用の note から環境依存の絶対パス（private/・ROOT・/home/...）を除去する。"""
-    s = str(text or "")
+    s = norm(text) if normalized else str(text or "")
     for base, label in ((str(private_dir().resolve()), ""), (str(ROOT.resolve()), "")):
+        if normalized:
+            base = norm(base)
         if base:
             s = s.replace(base + os.sep, label)
-            s = s.replace(base, "<private>" if base == str(private_dir().resolve()) else "<repo>")
+            s = s.replace(base, "<private>" if base == (norm(str(private_dir().resolve())) if normalized else str(private_dir().resolve())) else "<repo>")
     s = re.sub(r"/home/[A-Za-z0-9._-]+/", "/home/<user>/", s)
     return s
 

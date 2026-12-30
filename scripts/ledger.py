@@ -733,43 +733,37 @@ def _pick(d, keys):
     return out
 
 def _portable_task_labels(tasks):
-    """Redact labels without coalescing different task identities.
+    """Stable, anonymized labels for a normalized identity group.
 
-    Labels are allocated by identity group, including retired rows, so retries
-    and completed history keep their grouping. A suffix uses only an already
-    public random task ID, not a private path or a hash of one.
+    A transformed group receives its opaque label even in a singleton export.
+    Later groups must not rename it. The anchor is the first creation revision,
+    not the minimum random ID (a later --again can have a smaller ID).
     """
     groups = {}
     for src in tasks:
         groups.setdefault(c.task_key(src), []).append(src)
-    projected = {}
+    projected, occupied = {}, set()
     for key, group in groups.items():
-        # Prefer a representation from the group that redaction actually shortened.
-        candidates = [(c.redact_note(t["title"]),
-                       c.redact_note(t["domain"]) if t.get("domain") is not None else None)
-                      for t in group]
-        projected[key] = min(candidates, key=lambda x: len(x[0]) + len(x[1] or ""))
-    buckets = {}
-    for key, (title, domain) in projected.items():
-        buckets.setdefault(c.make_key(title, domain), []).append(key)
-    occupied = set(buckets)
-    for base, keys in buckets.items():
-        if len(keys) == 1:
-            continue
-        for key in keys:
-            if key == base:  # preserve the real, unredacted label if present
-                continue
-            title, domain = projected[key]
-            opaque = min(t["id"] for t in groups[key])
-            n = 0
-            while True:
-                label = f"{title} [portable:{opaque}{'-' + str(n) if n else ''}]"
-                pair = c.make_key(label, domain)
-                if pair not in occupied:
-                    occupied.add(pair)
-                    projected[key] = (label, domain)
-                    break
-                n += 1
+        # Derive from the normalized source pair, not one member's spelling.
+        # The same group can have multiple case/whitespace variants.
+        title, domain = json.loads(key)
+        title = c.redact_note(title, normalized=True)
+        domain = c.redact_note(domain, normalized=True)
+        if c.make_key(title, domain) != key:
+            anchor = min(group, key=lambda t: (
+                t["history"][0].get("rev", 0) if t["history"] else 0,
+                t["id"]))["id"]
+            # Encode a public ID, not private text, and preserve case distinctions
+            # even though label comparison itself uses casefold.
+            opaque = anchor.encode("ascii").hex()
+            title = f"{title} [portable:{opaque}]"
+        pair = c.make_key(title, domain)
+        if pair in occupied:
+            # A literal user label can intentionally be spelled exactly like
+            # our public alias. Never silently merge or rename an old identity.
+            raise ChronosError(1, "匿名化した作業キーが既存の表示ラベルと衝突しました。台帳は変更していません")
+        occupied.add(pair)
+        projected[key] = (title, domain)
     return projected
 
 
@@ -786,7 +780,8 @@ def export_ledger(d):
         original_identity = c.task_key(src)
         title, domain = labels[original_identity]
         if c.make_key(t["title"], t.get("domain")) != c.make_key(title, domain):
-            t["title"], t["domain"] = title, domain
+            t["title"] = title
+            t["domain"] = None if src.get("domain") is None and not domain else domain
         # Derive storage key from public labels. Never export the source's
         # private, unredacted key. Unchanged legacy rows retain their v2 format.
         t["key"] = (src["key"] if c.task_key(t) == original_identity

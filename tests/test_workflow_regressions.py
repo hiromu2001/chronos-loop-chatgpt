@@ -137,3 +137,70 @@ class WorkflowRegressionTests(Base):
             row = twice[tid]
             self.assertEqual(self.ok("add", row["title"], private=fresh)["task"]["id"], tid)
 
+
+    def test_later_collision_does_not_rename_singleton_export(self):
+        a = self.add("Check /home/alice/report.csv")
+        out1 = self.tmp / "first-export.json"
+        self.ok("export", "--out", out1)
+        fresh = self.tmp / "fresh"
+        self.ok("import", out1, private=fresh)
+        old = self.ok("show", a, private=fresh)["task"]
+        b = self.add("Check /home/bob/report.csv")
+        path = self.tmp / "second-export.json"
+        self.ok("export", "--out", path)
+        self.ok("import", path, "--replace", private=fresh)
+        rows = {t["id"]: t for t in self.ok("list", private=fresh)["tasks"]}
+        self.assertEqual(rows[a]["title"], old["title"])
+        self.assertEqual(rows[a]["key"], old["key"])
+        self.assertNotEqual(rows[a]["key"], rows[b]["key"])
+        repeat = self.tmp / "repeated.json"
+        self.ok("export", "--out", repeat, private=fresh)
+        self.ok("import", repeat, "--replace", private=fresh)
+
+    def test_again_with_smaller_generated_id_keeps_first_label(self):
+        def add_fixed(title, tid, *flags):
+            with patch.object(core, "new_id", return_value=tid), redirect_stdout(StringIO()) as buf:
+                self.assertEqual(ledger.main(["add", title, "--json", *flags]), 0)
+            return json.loads(buf.getvalue())["task"]["id"]
+        old = add_fixed("Check /home/alice/report.csv", "ffffffff")
+        first = self.tmp / "first.json"
+        fresh = self.tmp / "fresh"
+        self.ok("export", "--out", first)
+        self.ok("import", first, private=fresh)
+        label = self.ok("show", old, private=fresh)["task"]["title"]
+        self.ok("cancel", old, "--why", "revised work")
+        new = add_fixed("CHECK /HOME/ALICE/REPORT.CSV", "00000001", "--again")
+        second = self.tmp / "second.json"
+        self.ok("export", "--out", second)
+        self.assertNotIn("/home/alice/", second.read_text().casefold())
+        self.ok("import", second, "--replace", private=fresh)
+        rows = {t["id"]: t for t in self.ok("list", private=fresh)["tasks"]}
+        self.assertEqual(rows[old]["title"], label)
+        self.assertEqual(rows[new]["title"], label)
+        self.assertEqual(rows[old]["key"], rows[new]["key"])
+
+    def test_preexisting_unadorned_portable_label_remains_compatible(self):
+        # An older exporter could emit the already anonymized label unadorned.
+        # Recreate that ordinary data shape and preserve it on future exports.
+        a = self.add("Check /home/alice/report.csv")
+        first = self.tmp / "old.json"
+        raw_key = core.task_key(self.task(a))
+        with patch.object(ledger, "_portable_task_labels", return_value={
+                raw_key: ("Check /home/<user>/report.csv", None)
+        }), redirect_stdout(StringIO()):
+            self.assertEqual(ledger.main(["export", "--out", str(first), "--json"]), 0)
+        fresh = self.tmp / "fresh"
+        self.ok("import", first, private=fresh)
+        old = self.ok("show", a, private=fresh)["task"]
+        b = self.ok("add", "Check /home/bob/report.csv", private=fresh)["task"]["id"]
+        second = self.tmp / "second.json"
+        self.ok("export", "--out", second, private=fresh)
+        exported = {t["id"]: t for t in json.loads(second.read_text())["ledger"]["tasks"]}
+        self.assertEqual(exported[a]["title"], old["title"])
+        self.assertEqual(exported[a]["key"], old["key"])
+        self.assertNotEqual(exported[a]["key"], exported[b]["key"])
+        another = self.tmp / "another"
+        self.ok("import", second, private=another)
+        third = self.tmp / "third.json"
+        self.ok("export", "--out", third, private=another)
+        self.ok("import", third, "--replace", private=another)
